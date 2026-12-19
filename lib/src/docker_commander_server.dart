@@ -289,8 +289,11 @@ class DockerHostServer {
       response = await _processOperation(request, operation, requestParameters,
           requestContentType, requestBody);
     } catch (e, s) {
+      // Redacted as the operation's log line (see [_processOperation]): a
+      // failed `run` would otherwise log its environment's passwords.
       _log.severe(
-          'Error processing request: $request > operation: $operation ; parameters: $requestParameters ; body: $requestBody',
+          DockerHost.redactSecrets(
+              'Error processing request: $request > operation: $operation ; parameters: $requestParameters ; body: $requestBody'),
           e,
           s);
     }
@@ -303,7 +306,7 @@ class DockerHostServer {
       var responseBody = _bodyToShortString(response);
 
       print(
-          '[SERVER]\tRESPONSE> responseStatus: ${request.response.statusCode} ; body: ${responseBody.length < 10 ? responseBody : responseBody.length} >> operation: $operation ; parameters: $requestParameters');
+          '[SERVER]\tRESPONSE> responseStatus: ${request.response.statusCode} ; body: ${responseBody.length < 10 ? responseBody : responseBody.length} >> operation: $operation ; parameters: ${DockerHost.redactSecrets('$requestParameters')}');
     }
 
     _setResponseCORS(request);
@@ -429,8 +432,10 @@ class DockerHostServer {
       ContentType? contentType,
       String body) async {
     if (operation != 'stdout' && operation != 'stderr') {
-      _log.info(
-          '[SERVER]\tPROCESS OPERATION>\t operation: $operation ; parameters: $parameters ; body: $body');
+      // Redacted: a `run` carries the container's environment (database
+      // passwords...).
+      _log.info(DockerHost.redactSecrets(
+          '[SERVER]\tPROCESS OPERATION>\t operation: $operation ; parameters: $parameters ; body: $body'));
     }
 
     if (operation == 'auth') {
@@ -470,6 +475,8 @@ class DockerHostServer {
         return _processWaitExit(request, parameters, parseJSON(body));
       case 'stop':
         return _processStop(request, parameters, parseJSON(body));
+      case 'release':
+        return _processRelease(request, parameters, parseJSON(body));
       case 'list-formulas':
         return _processListFormulas(request, parameters);
       case 'get-formulas-class-name':
@@ -709,12 +716,28 @@ class DockerHostServer {
   }
 
   /// Parses the `options` parameter: a JSON [DockerRunOptions].
+  ///
+  /// [DockerRunOptions.stopWhenProcessExits] is dropped (with a warning):
+  /// the `pid` is of the client's machine, yet the watcher would run here
+  /// and remove the container once no process of THIS machine has that
+  /// `pid` (a bogus one: about a second after the start). The client
+  /// ([DockerHostRemote]) already refuses it; this guards against any other
+  /// client sending it.
   DockerRunOptions? _parseRunOptions(Map<String, String> parameters, json) {
     String? optionsEncoded = _getParameter(parameters, json, 'options');
     if (isEmptyString(optionsEncoded, trim: true)) return null;
 
     var optionsJson = parseJSON(optionsEncoded);
-    return optionsJson is Map ? DockerRunOptions.fromJson(optionsJson) : null;
+    if (optionsJson is! Map) return null;
+
+    if (optionsJson['stopWhenProcessExits'] != null) {
+      _log.warning('Ignoring `stopWhenProcessExits` '
+          '(${optionsJson['stopWhenProcessExits']}) sent by a client: the '
+          'process must be on the Docker host machine');
+      optionsJson = {...optionsJson}..remove('stopWhenProcessExits');
+    }
+
+    return DockerRunOptions.fromJson(optionsJson);
   }
 
   Future<Map?> _processRun(
@@ -744,6 +767,12 @@ class DockerHostServer {
     String? outputAsLines = _getParameter(parameters, json, 'outputAsLines');
     String? outputLimit = _getParameter(parameters, json, 'outputLimit');
 
+    // The client has ready functions (which can't be sent): an attached
+    // shared runner replays the startup output for them (see
+    // [DockerHostLocal.run]). Absent from older clients: `false`.
+    var hasReadyFunction =
+        parseBool(_getParameter(parameters, json, 'hasReadyFunction')) ?? false;
+
     var options = _parseRunOptions(parameters, json);
 
     var ports = isNotEmptyString(portsLine) ? portsLine!.split(',') : null;
@@ -761,6 +790,7 @@ class DockerHostServer {
     }
 
     var runner = await _dockerHostLocal!.run(imageName,
+        replayStartupOutputOnAttach: hasReadyFunction,
         version: version,
         imageArgs: imageArgs,
         containerName: name,
@@ -786,6 +816,10 @@ class DockerHostServer {
       'id': runner.id,
       'ports': runner.ports,
       'reused': runner.isReused,
+      // Tells the client its ready functions see the startup output of a
+      // reused container (an older server doesn't send it: the client then
+      // treats a reused runner as ready at once).
+      'replaysStartupOutput': hasReadyFunction,
     };
   }
 
@@ -793,7 +827,9 @@ class DockerHostServer {
       HttpRequest request, Map<String, String> parameters, json) async {
     if (_dockerHostLocal == null) return null;
 
-    _log.info('_processExec> parameters: $parameters');
+    // The command's arguments may hold secrets (`MYSQL_PWD=...`):
+    _log.info(
+        '_processExec> parameters: ${DockerHost.redactSecrets('$parameters')}');
 
     String cmd = _getParameter(parameters, json, 'cmd');
     String? argsEncoded = _getParameter(parameters, json, 'args');
@@ -910,6 +946,26 @@ class DockerHostServer {
       timeout: timeoutDuration,
     );
     return ok;
+  }
+
+  /// Releases the shared runner `instanceID` of a client
+  /// (`DockerRunnerRemote.release`): stops following its container's
+  /// logs and forgets it, leaving the container running (see
+  /// [DockerRunner.release]). Without this, the server would keep a
+  /// runner, and its `docker logs --follow`, for every client run until
+  /// the container stops. Returns `false` if there's no such runner, or it
+  /// isn't shared.
+  Future<bool> _processRelease(
+      HttpRequest request, Map<String, String> parameters, json) async {
+    if (_dockerHostLocal == null) return false;
+
+    var instanceID = _getParameterAsInt(parameters, json, 'instanceID');
+    if (instanceID == null) return false;
+
+    var runner = _dockerHostLocal!.getRunnerByInstanceID(instanceID);
+    if (runner == null) return false;
+
+    return runner.release();
   }
 
   Future<Map?> _processOutput(HttpRequest request, String type,

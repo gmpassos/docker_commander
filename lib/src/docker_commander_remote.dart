@@ -204,13 +204,30 @@ class DockerHostRemote extends DockerHost {
     OutputReadyFunction? stderrReadyFunction,
     OutputReadyType? outputReadyType,
   }) async {
+    // The `pid` would be of this machine, but the watcher would run on the
+    // server's:
+    if (options?.stopWhenProcessExits != null) {
+      throw ArgumentError.value(
+          options!.stopWhenProcessExits,
+          'stopWhenProcessExits',
+          'Not supported by a remote host: the process must be on the '
+              'Docker host machine');
+    }
+
     ports = DockerHost.normalizeMappedPorts(ports);
 
     var imageArgsEncoded = (imageArgs != null && imageArgs.isNotEmpty)
         ? encodeJSON(imageArgs)
         : null;
 
+    var hasReadyFunction =
+        stdoutReadyFunction != null || stderrReadyFunction != null;
+
     var response = await _httpClient.getJSON('run', parameters: {
+      // The ready functions run here (they can't be sent): with them, a
+      // server attaching to a running shared container replays its startup
+      // output, for them to check (see `DockerHostLocal.run`).
+      if (hasReadyFunction) 'hasReadyFunction': 'true',
       'image': image,
       if (version != null) 'version': version,
       if (imageArgsEncoded != null) 'imageArgs': imageArgsEncoded,
@@ -251,6 +268,20 @@ class DockerHostRemote extends DockerHost {
     outputReadyType ??= DockerHost.resolveOutputReadyType(
         stdoutReadyFunction, stderrReadyFunction);
 
+    // The server attached to an already running shared container:
+    // - With `replaysStartupOutput` (asked with `hasReadyFunction`), it
+    //   follows the logs since the container started: the ready functions
+    //   here check that output, and wait for it if the container is still
+    //   starting, as a local attached run does.
+    // - Otherwise (no ready functions, or an older server, which ignores
+    //   `hasReadyFunction`), it follows the logs from that moment only:
+    //   ready at once, as a local run without ready functions. The
+    //   database configs still wait for connections.
+    var replaysStartupOutput = response['replaysStartupOutput'] == true;
+    if (isReused && !replaysStartupOutput) {
+      outputReadyType = OutputReadyType.startsReady;
+    }
+
     stdoutReadyFunction ??= (outputStream, data) => true;
     stderrReadyFunction ??= (outputStream, data) => true;
 
@@ -268,7 +299,8 @@ class DockerHostRemote extends DockerHost {
         stderrReadyFunction,
         outputReadyType,
         id,
-        isReused: isReused);
+        isReused: isReused,
+        isShared: options?.reuse ?? false);
 
     _runners[instanceID] = runner;
 
@@ -492,6 +524,41 @@ class DockerHostRemote extends DockerHost {
     return ok!;
   }
 
+  /// Releases the shared [runner] (see [DockerRunnerRemote.release]): asks
+  /// the server to release its runner, then stops syncing its output and
+  /// forgets it here.
+  ///
+  /// Returns whether the server released it. An older server, without the
+  /// `release` operation, answers with an error (404): logged, so the
+  /// leftover `docker logs --follow` on the server is explained.
+  Future<bool> _releaseRunner(DockerRunnerRemote runner) async {
+    var instanceID = runner.instanceID;
+    _runners.remove(instanceID);
+    _processes.remove(instanceID);
+
+    for (var c in runner._outputClients) {
+      c.stop();
+    }
+
+    bool? released;
+    try {
+      released = await _httpClient.getJSON('release',
+          parameters: {'instanceID': '$instanceID'}) as bool?;
+    } catch (e) {
+      _log.warning(
+          'Server error releasing runner $instanceID (older server, without '
+          'the `release` operation?): $e');
+    }
+
+    if (released == null) {
+      _log.warning("The server didn't release runner $instanceID (older "
+          'server, without the `release` operation?): it keeps following '
+          'the container logs until the container stops.');
+    }
+
+    return released ?? false;
+  }
+
   Future<bool> processWaitReady(int instanceID) async {
     var ok = await _httpClient.getJSON('wait_ready',
         parameters: {'instanceID': '$instanceID'}) as bool?;
@@ -583,6 +650,9 @@ class DockerRunnerRemote extends DockerProcessRemote implements DockerRunner {
   @override
   final bool isReused;
 
+  @override
+  final bool isShared;
+
   DockerRunnerRemote(
       DockerHostRemote dockerHostRemote,
       int instanceID,
@@ -595,7 +665,8 @@ class DockerRunnerRemote extends DockerProcessRemote implements DockerRunner {
       OutputReadyFunction stderrReadyFunction,
       OutputReadyType outputReadyType,
       this.id,
-      {this.isReused = false})
+      {this.isReused = false,
+      this.isShared = false})
       : super(
             dockerHostRemote,
             instanceID,
@@ -609,13 +680,58 @@ class DockerRunnerRemote extends DockerProcessRemote implements DockerRunner {
   @override
   List<String> get ports => List.unmodifiable(_ports ?? []);
 
+  /// A shared runner stopped with [force] stops its container by ID (or
+  /// name): it also works after this runner was released (no longer
+  /// registered here nor on the server).
   @override
-  Future<bool> stop({Duration? timeout}) =>
-      dockerHost.stopByInstanceID(instanceID, timeout: timeout);
+  Future<bool> stop({Duration? timeout, bool force = false}) {
+    if (isShared) {
+      if (!force) return release();
+      var containerId = id;
+      return dockerHost.stopByName(
+          containerId != null && containerId.isNotEmpty
+              ? containerId
+              : containerName,
+          timeout: timeout);
+    }
+    return dockerHost.stopByInstanceID(instanceID, timeout: timeout);
+  }
+
+  bool _released = false;
+
+  /// Returns `true` if this shared runner was released (see [release]).
+  bool get isReleased => _released;
+
+  /// Releases this shared runner: the server releases its own runner (see
+  /// [DockerRunner.release]), and this client stops syncing its output and
+  /// forgets it. Afterwards it isn't running ([isRunning] `false`), and
+  /// [waitExit] returns `null`, without an [exitCode].
+  ///
+  /// A server without the `release` operation (older versions) keeps
+  /// following the container's logs until it stops: logged, and released
+  /// on this side anyway.
+  @override
+  Future<bool> release() async {
+    if (!isShared) return false;
+    if (_released) return true;
+    _released = true;
+
+    await dockerHost._releaseRunner(this);
+    return true;
+  }
+
+  @override
+  bool get isRunning => !_released && super.isRunning;
+
+  @override
+  Future<int?> waitExit({int? desiredExitCode, Duration? timeout}) async {
+    if (_released) return null;
+    return super.waitExit(desiredExitCode: desiredExitCode, timeout: timeout);
+  }
 
   @override
   String toString() {
-    return 'DockerRunnerRemote{id: $id, image: $image, containerName: $containerName, ports: $ports${isReused ? ', reused' : ''}}';
+    return 'DockerRunnerRemote{id: $id, image: $image, containerName: $containerName, ports: $ports${isReused ? ', reused' : ''}${isShared ? ', shared' : ''}}';
   }
 }
 

@@ -1,6 +1,6 @@
 name: docker_commander
 description: A Docker manager for local and remote host machines. Works with personalized containers and pre-configured popular containers, like PostgreSQL, Apache HTTPD and NGINX.
-version: 3.1.0
+version: 3.2.0
 homepage: https://github.com/gmpassos/docker_commander
 
 environment:
@@ -15,7 +15,9 @@ dependencies:
   mercury_client: ^2.3.0
   logging: ^1.3.0
   collection: ^1.19.1
-  apollovm: ^2.31.0
+  # 2.36.3: 2.36.1 and 2.36.2 fail to load the formulas (a class field read in
+  # a string interpolation, while formulas load concurrently).
+  apollovm: ^2.36.3
   version: ^3.0.2
 
 dev_dependencies:

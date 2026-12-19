@@ -373,7 +373,7 @@ Future<void> doRunOptionsTests(
       await container.stop(timeout: Duration(seconds: 5));
     });
 
-    test('reuse across sessions, and cleanupSession per session', () async {
+    test('reuse across sessions; cleanupSession never removes it', () async {
       config() => PostgreSQLContainerConfig(
             hostPort: 0,
             ephemeral: true,
@@ -394,16 +394,52 @@ Future<void> doRunOptionsTests(
       expect(second.id, equals(first.id));
       expect(second.hostPortFor(5432), equals(first.hostPortFor(5432)));
 
-      // The reused container belongs to the first session:
+      // A shared container belongs to no session: not even the session
+      // that started it removes it under the other one.
       expect(await other.cleanupSession(), isEmpty);
+      expect(await dockerCommander.cleanupSession(), isEmpty);
       expect(await dockerCommander.psContainerNames(), contains(first.name));
+      expect(second.isRunning, isTrue);
 
-      expect(await dockerCommander.cleanupSession(), contains(first.name));
+      // Removed explicitly:
+      expect(
+          await first.stop(force: true, timeout: Duration(seconds: 5)), isTrue);
+      await first.waitExit();
 
-      // Nothing running with that config anymore: a new container.
+      // Nothing running with that config anymore: a new container, with
+      // the same name (derived from the config).
       var third = await config().run(dockerCommander);
       expect(third.isReused, isFalse);
-      expect(third.name, isNot(equals(first.name)));
+      expect(third.name, equals(first.name));
+      expect(third.id, isNot(equals(first.id)));
+
+      await third.stop(force: true, timeout: Duration(seconds: 5));
+    });
+
+    test('a shared runner: release, then stop(force: true)', () async {
+      var container = await dockerCommander.run(
+        'alpine',
+        imageArgs: ['sh', '-c', 'echo started; sleep 600'],
+        options: DockerRunOptions(reuse: true, labels: {
+          'docker_commander.test': 'release-${dockerCommander.session}'
+        }),
+      );
+      expect(container, isNotNull);
+      expect(container!.isShared, isTrue);
+      var name = container.name;
+
+      expect(await container.release(), isTrue);
+      expect(container.isRunning, isFalse);
+      expect(await container.waitExit(), isNull,
+          reason: 'a released runner reports no container exit');
+      expect(dockerCommander.dockerHost.getRunnersInstanceIDs(),
+          isNot(contains(container.instanceID)));
+      expect(await dockerCommander.isContainerRunning(name), isTrue);
+
+      // Stops it even though released (no longer a runner of the host):
+      expect(await container.stop(force: true, timeout: Duration(seconds: 1)),
+          isTrue);
+      expect(await dockerCommander.isContainerRunning(name), isFalse);
     });
 
     test('getContainerIDByName matches the exact name', () async {

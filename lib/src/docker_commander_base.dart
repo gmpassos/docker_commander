@@ -8,7 +8,7 @@ import 'docker_commander_run_options.dart';
 class DockerCommander extends DockerCMDExecutor {
   /// The current version of `docker_commander` package.
   // ignore: non_constant_identifier_names
-  static final String VERSION = '3.1.0';
+  static final String VERSION = '3.2.0';
 
   /// Docker machine host.
   final DockerHost dockerHost;
@@ -268,6 +268,12 @@ class DockerCommander extends DockerCMDExecutor {
   /// Removes the containers started by this [session]
   /// (see [DockerRunOptions.labelSession]).
   /// Returns the names of the removed containers.
+  ///
+  /// Shared containers ([DockerRunOptions.reuse]) carry no session label,
+  /// so they're never removed here, even by the session that started them:
+  /// other sessions (and processes) may be using them. They're removed by
+  /// their [DockerRunOptions.stopWhenProcessExits] watcher, or by an
+  /// explicit `stop(force: true)` of one of their runners.
   Future<List<String>> cleanupSession() async => removeContainersByLabel(
       {DockerRunOptions.labelSession: '${dockerHost.session}'});
 
@@ -585,7 +591,15 @@ class DockerContainer {
           runner.dockerHost, name, containerFilePath, hostFilePath);
 
   /// Stops this container.
-  Future<bool> stop({Duration? timeout}) => runner.stop(timeout: timeout);
+  ///
+  /// A shared container ([isShared], run with [DockerRunOptions.reuse]) is
+  /// only released (see [release]), unless [force] is `true`.
+  Future<bool> stop({Duration? timeout, bool force = false}) =>
+      runner.stop(timeout: timeout, force: force);
+
+  /// Releases this container's runner without stopping the container,
+  /// which keeps running for its other runners. See [DockerRunner.release].
+  Future<bool> release() => runner.release();
 
   /// The `STDOUT` of the container.
   Output? get stdout => runner.stdout;
@@ -626,6 +640,10 @@ class DockerContainer {
   /// Returns `true` if this container was already running and was reused
   /// (see [DockerRunOptions.reuse]).
   bool get isReused => runner.isReused;
+
+  /// Returns `true` if this container can be shared with other runners
+  /// (see [DockerRunner.isShared]).
+  bool get isShared => runner.isShared;
 
   /// Returns the health status of this container (`starting`, `healthy` or
   /// `unhealthy`), or `null` if it has no health check.

@@ -1,5 +1,8 @@
 @Tags(['no_docker'])
 @TestOn('vm')
+import 'dart:async';
+import 'dart:convert';
+
 import 'package:docker_commander/docker_commander_vm.dart';
 import 'package:test/test.dart';
 
@@ -459,6 +462,172 @@ void main() {
       expect(h1, isNot(equals(h3)));
       expect(h1, isNot(equals(h4)));
     });
+
+    test('computeConfigHash: stopWhenProcessExits', () {
+      hash(int? pid) => DockerHostLocal.computeConfigHash('postgres', null,
+          null, null, DockerRunOptions(stopWhenProcessExits: pid));
+
+      expect(hash(100), equals(hash(100)));
+      expect(hash(100), isNot(equals(hash(101))));
+      expect(hash(100), isNot(equals(hash(null))));
+
+      // With an explicit name (one container per name), it isn't part of it:
+      namedHash(int? pid) => DockerHostLocal.computeConfigHash('postgres', null,
+          'pg1', null, DockerRunOptions(stopWhenProcessExits: pid));
+
+      expect(namedHash(100), equals(namedHash(101)));
+      expect(namedHash(100), equals(namedHash(null)));
+    });
+
+    test('sharedContainerName', () {
+      expect(DockerHostLocal.sharedContainerName('0123456789abcdef'),
+          equals('docker_commander-shared-0123456789abcdef'));
+    });
+  });
+
+  group('stopWhenProcessExits', () {
+    test('JSON, merge, properties; not a Docker argument', () {
+      var options = DockerRunOptions(stopWhenProcessExits: 1234);
+
+      expect(options.toArgs(), isEmpty);
+      expect(options.toJson(), equals({'stopWhenProcessExits': 1234}));
+      expect(
+          DockerRunOptions.fromJson({'stopWhenProcessExits': '1234'})
+              .stopWhenProcessExits,
+          equals(1234));
+      expect(
+          DockerRunOptions.fromProperties({'stop-when-process-exits': '1234'})
+              .stopWhenProcessExits,
+          equals(1234));
+
+      expect(
+          DockerRunOptions(reuse: true)
+              .merge(options)
+              .merge(DockerRunOptions(user: 'x'))
+              .stopWhenProcessExits,
+          equals(1234));
+    });
+
+    test('a remote host refuses it', () async {
+      var dockerCommander = DockerCommander(DockerHostRemote('localhost', 1));
+
+      await expectLater(
+          dockerCommander.dockerHost.run('alpine',
+              options: DockerRunOptions(stopWhenProcessExits: 1234)),
+          throwsArgumentError);
+    });
+  });
+
+  group('redactSecrets', () {
+    test('command lines', () {
+      expect(
+          DockerHost.redactSecrets('run -e POSTGRES_USER=postgres '
+              '-e POSTGRES_PASSWORD=s3cret -e MYSQL_ROOT_PASSWORD=x1 '
+              'postgres'),
+          equals('run -e POSTGRES_USER=postgres -e POSTGRES_PASSWORD=*** '
+              '-e MYSQL_ROOT_PASSWORD=*** postgres'));
+      expect(DockerHost.redactSecrets('env MYSQL_PWD=abc mysql -uroot'),
+          equals('env MYSQL_PWD=*** mysql -uroot'));
+      expect(DockerHost.redactSecrets('mysql --password=abc -e "SELECT 1"'),
+          equals('mysql --password=*** -e "SELECT 1"'));
+      expect(DockerHost.redactSecrets('export PGPASSWORD="a b"; psql'),
+          equals('export PGPASSWORD=***; psql'));
+      expect(DockerHost.redactSecrets('API_TOKEN=t&FOO=bar'),
+          equals('API_TOKEN=***&FOO=bar'));
+    });
+
+    test('JSON', () {
+      expect(
+          DockerHost.redactSecrets(
+              '{"user": "u", "password": "p", "Env": ["DB_SECRET=z"]}'),
+          equals('{"user": "u", "password": "***", "Env": ["DB_SECRET=***"]}'));
+      // Escaped quotes inside the value (and the name) don't end it early:
+      expect(
+          DockerHost.redactSecrets(
+              r'{"password": "a\"b,c", "x\"token": "t\\\"u", "n": 1}'),
+          equals(r'{"password": "***", "x\"token": "***", "n": 1}'));
+      expect(DockerHost.redactSecrets(r'PGPASSWORD="a\" b"; psql'),
+          equals('PGPASSWORD=***; psql'));
+      // A JSON array item (`docker inspect`'s `Env`): the whole value, up
+      // to its closing unescaped quote, even with spaces, `,` or `\"`:
+      expect(
+          DockerHost.redactSecrets(
+              r'{"Env": ["POSTGRES_PASSWORD=pa ss,word", "A=1",'
+              '\n  "DB_TOKEN=x\\" y,z", "PATH=/bin"]}'),
+          equals('{"Env": ["POSTGRES_PASSWORD=***", "A=1",'
+              '\n  "DB_TOKEN=***", "PATH=/bin"]}'));
+      // A quoted script that isn't an array item keeps its command:
+      expect(DockerHost.redactSecrets('sh -c "PGPASSWORD=x psql -c 1"'),
+          equals('sh -c "PGPASSWORD=*** psql -c 1"'));
+    });
+
+    test('per argument', () {
+      expect(
+          DockerHost.redactSecretArgs([
+            'run',
+            '-e',
+            'POSTGRES_PASSWORD=abc,def ghi&j;k',
+            '-e',
+            'POSTGRES_USER=postgres',
+            '--password=p,q',
+            'sh',
+            '-c',
+            'echo 1; MYSQL_PWD=x mysql',
+          ]).join(' '),
+          equals('run -e POSTGRES_PASSWORD=*** -e POSTGRES_USER=postgres '
+              '--password=*** sh -c echo 1; MYSQL_PWD=*** mysql'));
+    });
+  });
+
+  group('OutputStream limit', () {
+    test('trims the oldest entries of a large batch at once', () {
+      var lines = OutputStream<String>(OutputStreamType.stdout, utf8, true, 3,
+          (output, data) => false, Completer<bool>());
+
+      // A batch much larger than the limit (as a whole log snapshot):
+      lines.addAll([for (var i = 0; i < 100000; ++i) 'l$i\n']);
+      expect(lines.data, equals(['l99997\n', 'l99998\n', 'l99999\n']));
+      expect(lines.entriesRemoved, equals(99997));
+      expect(
+          lines.contentRemoved,
+          equals([for (var i = 0; i < 99997; ++i) 'l$i\n'.length]
+              .fold<int>(0, (a, b) => a + b)));
+
+      lines.add('x\n');
+      expect(lines.data, equals(['l99998\n', 'l99999\n', 'x\n']));
+      expect(lines.entriesRemoved, equals(99998));
+      // [OutputStream.getEntries] offsets count the removed entries:
+      expect(lines.getEntries(realOffset: 99999), equals(['l99999\n', 'x\n']));
+
+      var bytes = OutputStream<int>(OutputStreamType.stdout, utf8, false, 4,
+          (output, data) => false, Completer<bool>());
+      bytes.addAll(List.generate(1000000, (i) => i % 256));
+      // The last 4 of 1000000 entries (`i % 256`, i = 999996..999999):
+      expect(bytes.data, equals([60, 61, 62, 63]));
+      expect(bytes.entriesRemoved, equals(999996));
+      expect(bytes.contentRemoved, equals(999996));
+    });
+  });
+
+  group('database names', () {
+    test('databaseNamePattern', () {
+      for (var name in ['db', '_db', 'db_1', 'A' * 63]) {
+        expect(databaseNamePattern.hasMatch(name), isTrue, reason: name);
+      }
+      for (var name in [
+        '',
+        '1db',
+        'db-1',
+        'db 1',
+        'db"x',
+        'db`x',
+        "db'x",
+        'db;drop',
+        'A' * 64,
+      ]) {
+        expect(databaseNamePattern.hasMatch(name), isFalse, reason: name);
+      }
+    });
   });
 
   group('DockerContainer', () {
@@ -626,4 +795,7 @@ class _FakeRunner extends DockerRunner {
   @override
   Future<int?> waitExit({int? desiredExitCode, Duration? timeout}) async =>
       null;
+
+  @override
+  Future<bool> release() async => false;
 }

@@ -245,6 +245,69 @@ abstract class DockerHost extends DockerCMDExecutor {
         restart: restart,
       ).merge(options);
 
+  /// Matches a secret assigned to a name containing `password`, `passwd`,
+  /// `pwd`, `secret` or `token` (any case): `POSTGRES_PASSWORD=x`,
+  /// `MYSQL_PWD=x`, `--password=x`, `PGPASSWORD="x"`. Group 1 is the name
+  /// and `=`, kept; the value (quoted, with escaped quotes allowed, or up
+  /// to a space, `&`, `;`, `,` or quote) is replaced. See [redactSecrets].
+  static final RegExp _secretAssignmentPattern = RegExp(
+      r'''(\b[A-Za-z0-9_.-]*(?:password|passwd|pwd|secret|token)[A-Za-z0-9_.-]*=)("(?:[^"\\]|\\.)*"|'[^']*'|[^\s&;,"']+)''',
+      caseSensitive: false);
+
+  /// Matches a JSON property with such a name: `"password": "x"`. Both
+  /// strings may hold escaped characters (`\"`), as JSON encodes them: a
+  /// value stopping at its first `\"` would leave the rest in the log.
+  static final RegExp _secretJSONPropertyPattern = RegExp(
+      r'''("(?:[^"\\]|\\.)*(?:password|passwd|pwd|secret|token)(?:[^"\\]|\\.)*"\s*:\s*)"(?:[^"\\]|\\.)*"''',
+      caseSensitive: false);
+
+  /// Matches a JSON array item that is a whole secret assignment, like the
+  /// `Env` of `docker inspect`: `["POSTGRES_PASSWORD=pa ss,word", ...]`.
+  /// Group 1 is the opening quote, the name and `=`, kept; the value runs
+  /// to the closing unescaped quote (whatever it holds: spaces, `,`),
+  /// where [_secretAssignmentPattern] would stop at the first space or `,`.
+  /// Only after `[` or `,` (an array item), so a quoted shell script that
+  /// starts with an assignment (`sh -c "PGPASSWORD=x psql"`) keeps its
+  /// command. See [redactSecrets].
+  static final RegExp _secretJSONItemPattern = RegExp(
+      r'''(?<=[\[,]\s*)("[A-Za-z0-9_.-]*(?:password|passwd|pwd|secret|token)[A-Za-z0-9_.-]*=)(?:[^"\\]|\\.)*"''',
+      caseSensitive: false);
+
+  /// Matches a whole command-line argument that assigns a secret (a name
+  /// as in [_secretAssignmentPattern], then `=`): group 1 is the name and
+  /// `=`. See [redactSecretArgs].
+  static final RegExp _secretArgumentPattern = RegExp(
+      r'''^([A-Za-z0-9_.-]*(?:password|passwd|pwd|secret|token)[A-Za-z0-9_.-]*=)''',
+      caseSensitive: false);
+
+  /// Returns [text] (a command line, or a request logged by the server)
+  /// with the values of secret assignments replaced by `***`, so logs
+  /// don't expose them (like the database passwords of the containers'
+  /// environment, or of the commands run inside them).
+  ///
+  /// In free text the end of a value is a guess (a space, `,`, `&`, `;`):
+  /// for command arguments, prefer [redactSecretArgs].
+  static String redactSecrets(String text) => text
+      // First: the whole value of a JSON item, before the assignment
+      // pattern cuts it at a space or `,` (it then only sees `***`).
+      .replaceAllMapped(_secretJSONItemPattern, (m) => '${m[1]}***"')
+      .replaceAllMapped(_secretAssignmentPattern, (m) => '${m[1]}***')
+      .replaceAllMapped(_secretJSONPropertyPattern, (m) => '${m[1]}"***"');
+
+  /// Returns the command arguments [args] redacted one by one, for a log
+  /// line: an argument that assigns a secret (`POSTGRES_PASSWORD=a,b c`,
+  /// `--password=x`) keeps only its name (`POSTGRES_PASSWORD=***`), as
+  /// everything after `=` is the value, whatever characters it has. Any
+  /// other argument goes through [redactSecrets] (e.g. a `sh -c` script
+  /// with an assignment inside).
+  static List<String> redactSecretArgs(List<String> args) => [
+        for (var arg in args)
+          switch (_secretArgumentPattern.firstMatch(arg)) {
+            var m? => '${m[1]}***',
+            null => redactSecrets(arg),
+          },
+      ];
+
   static OutputReadyType resolveOutputReadyType(
       OutputReadyFunction? stdoutReadyFunction,
       OutputReadyFunction? stderrReadyFunction) {
@@ -461,7 +524,8 @@ abstract class DockerHost extends DockerCMDExecutor {
 
     cmdArgs.add(containerInfos.image!);
 
-    _log.info('Service create[CMD]>\t${cmdArgs.join(' ')}');
+    _log.info(
+        'Service create[CMD]>\t${DockerHost.redactSecretArgs(cmdArgs).join(' ')}');
 
     var process = await command('service', cmdArgs);
     if (process == null) return null;
@@ -551,11 +615,20 @@ abstract class DockerHost extends DockerCMDExecutor {
   Future<bool> stopByName(String name, {Duration? timeout});
 
   /// Stops all [DockerRunner] returned by [getRunnersInstanceIDs].
+  ///
+  /// A shared runner ([DockerRunner.isShared]) is only released, as its
+  /// [DockerRunner.stop] does: its container may be in use by other
+  /// runners (other sessions or processes).
   Future<void> stopRunners() async {
     var instancesIDs = getRunnersInstanceIDs();
 
     for (var instanceID in instancesIDs) {
-      await stopByInstanceID(instanceID);
+      var runner = getRunnerByInstanceID(instanceID);
+      if (runner != null && runner.isShared) {
+        await runner.release();
+      } else {
+        await stopByInstanceID(instanceID);
+      }
     }
   }
 
@@ -656,13 +729,42 @@ abstract class DockerRunner extends DockerProcess {
   /// already running (see [DockerRunOptions.reuse]).
   bool get isReused;
 
+  /// Returns `true` if this runner's container can be shared with other
+  /// runners: it was run with [DockerRunOptions.reuse], whether this runner
+  /// started it or attached to it. [stop] only releases a shared runner.
+  bool get isShared => false;
+
   /// Stops this container.
-  Future<bool> stop({Duration? timeout}) =>
-      dockerHost.stopByInstanceID(instanceID, timeout: timeout);
+  ///
+  /// A [isShared] runner is only released (see [release]): the container
+  /// keeps running for the other runners attached to it. Pass [force] to
+  /// really stop it, for all of them: by its [id] (or name), so it also
+  /// works after this runner was released.
+  Future<bool> stop({Duration? timeout, bool force = false}) {
+    if (isShared) {
+      if (!force) return release();
+      var containerId = id;
+      return dockerHost.stopByName(
+          containerId != null && containerId.isNotEmpty
+              ? containerId
+              : containerName,
+          timeout: timeout);
+    }
+    return dockerHost.stopByInstanceID(instanceID, timeout: timeout);
+  }
+
+  /// Releases this runner without stopping its container: stops following
+  /// its output and forgets it. Returns `true` if released.
+  ///
+  /// A released runner isn't running ([isRunning] `false`) and its
+  /// [waitExit] returns `null`, without an [exitCode]: the container may
+  /// still be running for other runners, and its exit isn't followed
+  /// anymore.
+  Future<bool> release();
 
   @override
   String toString() {
-    return 'DockerRunner{id: $id, instanceID: $instanceID, containerName: $containerName, ready: $isReady, reused: $isReused, dockerHost: $dockerHost}';
+    return 'DockerRunner{id: $id, instanceID: $instanceID, containerName: $containerName, ready: $isReady, reused: $isReused, shared: $isShared, dockerHost: $dockerHost}';
   }
 }
 
@@ -1048,22 +1150,25 @@ class OutputStream<T> {
     _notifyWaitingData(entries);
   }
 
+  /// Drops the oldest entries over [limit], in one [List.removeRange]: one
+  /// `removeAt(0)` per entry shifts the whole buffer each time, quadratic
+  /// when a large batch arrives at once (like a whole log snapshot).
   void _checkDataLimit() {
-    if (limit > 0) {
-      if (stringData) {
-        while (_data.length > limit) {
-          var content = _data.removeAt(0);
-          ++_dataRemoved;
-          _contentRemoved += content.toString().length;
-        }
-      } else {
-        while (_data.length > limit) {
-          _data.removeAt(0);
-          ++_dataRemoved;
-          ++_contentRemoved;
-        }
+    if (limit <= 0) return;
+
+    var excess = _data.length - limit;
+    if (excess <= 0) return;
+
+    if (stringData) {
+      for (var i = 0; i < excess; ++i) {
+        _contentRemoved += _data[i].toString().length;
       }
+    } else {
+      _contentRemoved += excess;
     }
+
+    _data.removeRange(0, excess);
+    _dataRemoved += excess;
   }
 
   int _computeDataContentSize(List<T> data) {

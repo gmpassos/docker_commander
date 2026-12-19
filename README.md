@@ -473,6 +473,40 @@ await postgres.runSQLScript(schemaSQL);
 `MySQLContainerConfig` has the same `ephemeral`, `settings` and
 `extraEnvironment` parameters.
 
+### Multiple databases
+
+One server, a database per test (or per test file):
+
+```dart
+await postgres.createDatabase('test_a');
+await postgres.runSQLScript(schemaSQL, database: 'test_a');
+
+// A copy of `test_a` (schema and data), much faster than the schema again:
+await postgres.createDatabase('test_b', template: 'test_a');
+
+await postgres.listDatabases();          // [postgres, test_a, test_b]
+await postgres.databaseExists('test_b'); // true
+
+// Closes its open connections first:
+await postgres.dropDatabase('test_b', force: true);
+```
+
+`MySQLContainer` has the same methods (no `template`: MySQL has none).
+New database names are letters, digits and `_` (`databaseNamePattern`); an
+existing database (a `template`, `databaseExists`, `dropDatabase`, the
+`database` parameters) may also have a config's name, like `my-app`
+(`configNamePattern`). Any database can be a template, the config's
+included, as long as nothing else is connected to it.
+
+Known limitations of shared containers (`DockerRunOptions(reuse: true)`):
+the Windows `stopWhenProcessExits` watcher isn't run in CI; and through a
+remote host, the run that *starts* a shared container with ready functions
+can still miss a ready line if the container prints more than
+`outputLimit` lines before the client's first sync.
+
+`PostgreSQLContainer` and `MySQLContainer` wait until the server accepts
+connections (`pg_isready`, `mysqladmin ping`) before `run` returns.
+
 [postgresql]:https://www.postgresql.org/
 
 -------------------------------------------------------------------------------
@@ -509,7 +543,36 @@ Also: `shmSize`, `cpus`, `ulimits`, `user`, `workdir`, `entrypoint`, `init`,
   the ones left behind by an interrupted test run.
 - **Reuse:** with `reuse: true`, a run attaches to a running container started
   with the same image and options instead of starting a new one
-  (`container.isReused`).
+  (`container.isReused`). The container is named after its options, so of
+  runs starting at the same moment (in any process) exactly one starts it.
+  Its runners are shared: `stop()` releases a runner and leaves the container
+  running for the others; `stop(force: true)` stops it. An attaching run with
+  ready functions waits until they accept the container's output (checked
+  against its logs so far, without keeping them). A released runner's
+  `waitExit()` returns `null`; otherwise it's the container's exit code. A
+  stopped container with an explicit name and `cleanContainer: false` is
+  started again (its data kept), not removed. A shared container has no
+  session label: `cleanupSession()` never removes it (other sessions may use
+  it); remove it with `stopWhenProcessExits` or `stop(force: true)`.
+- **Removed when a process exits:** `stopWhenProcessExits: pid` removes the
+  container when that process exits, even if it's killed (a detached watcher,
+  on the local host only). With `reuse`, a `dart test` run (one process for
+  all its test files) shares one container, removed when the run ends:
+
+  ```dart
+  import 'dart:io' show pid;
+
+  var postgres = await PostgreSQLContainerConfig(
+    hostPort: 0,
+    ephemeral: true,
+    options: DockerRunOptions(reuse: true, stopWhenProcessExits: pid),
+  ).run(dockerCommander);
+
+  await postgres.createDatabase(myTestFileDatabase);
+  // ... the tests ...
+  await postgres.dropDatabase(myTestFileDatabase, force: true);
+  await postgres.stop(); // Released: still running for the other files.
+  ```
 - **Images:** `dockerCommander.ensureImage('postgres', version: '16')` pulls the
   image only if it isn't available yet.
 
