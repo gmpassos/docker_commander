@@ -123,16 +123,21 @@ class DockerRunOptions {
   ///   wait until it runs and attach to it.
   /// - The container runs detached (`docker run -d`); every runner, the one
   ///   that started it included, follows its logs. A runner attached to an
-  ///   already running container follows them from attach time only (no
-  ///   replay), and is ready at once (after its Docker healthcheck passes,
-  ///   if any): its output ready functions don't apply. The database
-  ///   configs check readiness themselves (`pg_isready`,
-  ///   `mysqladmin ping`).
+  ///   already running container keeps none of its past output: without
+  ///   output ready functions, it follows the logs from attach time and is
+  ///   ready at once; with them, they're checked against a snapshot of the
+  ///   logs so far, and if not ready yet it follows the logs since the
+  ///   container started until they are. It also waits for the Docker
+  ///   healthcheck, if any. The database configs check readiness
+  ///   themselves too (`pg_isready`, `mysqladmin ping`).
+  /// - A shared runner's exit code is the container's; a released runner
+  ///   reports none (`waitExit()` returns `null`).
   /// - A `docker run` failing for any reason other than the name being in
   ///   use throws a `StateError` with Docker's error.
   /// - Its runners are shared (`DockerRunner.isShared`): `stop()` only
   ///   releases the runner, leaving the container running for the others;
-  ///   `stop(force: true)` stops it for all.
+  ///   `stop(force: true)` stops it for all (also after a release).
+  ///   `DockerHost.stopRunners()` only releases them.
   /// - A reused container keeps the session label of the run that started
   ///   it (see `DockerCommander.cleanupSession`).
   /// - Only for `run`: `createContainer` ignores it.

@@ -536,7 +536,10 @@ Also: `shmSize`, `cpus`, `ulimits`, `user`, `workdir`, `entrypoint`, `init`,
   (`container.isReused`). The container is named after its options, so of
   runs starting at the same moment (in any process) exactly one starts it.
   Its runners are shared: `stop()` releases a runner and leaves the container
-  running for the others; `stop(force: true)` stops it.
+  running for the others; `stop(force: true)` stops it. An attaching run with
+  ready functions waits until they accept the container's output (checked
+  against its logs so far, without keeping them). A released runner's
+  `waitExit()` returns `null`; otherwise it's the container's exit code.
 - **Removed when a process exits:** `stopWhenProcessExits: pid` removes the
   container when that process exits, even if it's killed (a detached watcher,
   on the local host only). With `reuse`, a `dart test` run (one process for

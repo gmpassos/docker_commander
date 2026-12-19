@@ -10,11 +10,20 @@ per test file, removed when the run ends.
   refuses a name in use, so of runs starting at the same moment, in any
   process, exactly one starts the container; the others wait until it runs
   (`DockerHostLocal.sharedContainerWaitTimeout`) and attach to it. Every
-  runner follows its logs: the starting one from the start, an attached one
-  from attach time only (`docker logs --follow --tail 0`, no replay of the
-  whole log per client). An attached runner is ready at once (after the
-  container's Docker healthcheck passes, if it has one); the database
-  configs then wait for `pg_isready` / `mysqladmin ping`.
+  runner follows its logs: the starting one from the start; an attached one
+  keeps no past output (no replay of the whole log into every client's
+  buffer). Without ready functions, an attached runner follows from attach
+  time (`docker logs --follow --tail 0`) and is ready at once. With ready
+  functions, they're first checked against a one-shot snapshot of the logs
+  since the container started (then dropped): if ready, it follows from
+  attach time; if not (the container is still starting), it follows since
+  the container started (`--since <State.StartedAt>`) and is ready when they
+  say so, as a plain run. It also waits for the container's Docker
+  healthcheck, if any; the database configs then wait for `pg_isready` /
+  `mysqladmin ping`.
+  - A shared runner's `exitCode` / `waitExit()` are the container's exit
+    code (from `docker wait`, also for a container removed on exit), not
+    those of its `docker logs --follow` process.
   - Only a `docker run` failing because the name is in use counts as losing
     the race. Any other failure (e.g. a host port already allocated) throws
     a `StateError` with Docker's error at once, after removing the container
@@ -22,9 +31,11 @@ per test file, removed when the run ends.
   - A container with that name but another config hash (an explicit name) is
     an error: it's never attached to nor removed.
   - A stopped container with that name and hash (no `--rm`) is removed (by
-    ID) to free the name, once per run: if it's stopped again, the run
-    throws a `StateError` with its exit code and last log lines (a container
-    failing on start isn't restarted in a loop).
+    ID) to free the name, once per run: if another container (another ID)
+    with that name is then found stopped too, the run throws a `StateError`
+    with its exit code and last log lines (a container failing on start
+    isn't restarted in a loop). The same container seen again (its removal
+    failed, or Docker is removing it, `--rm`) is only removed again.
   - A container left `created` (its run killed between create and start)
     for longer than `DockerHostLocal.sharedContainerCreatedGracePeriod`
     (10s) is removed and the run starts it; stuck again, it throws.
@@ -32,11 +43,18 @@ per test file, removed when the run ends.
   runner of a `reuse` run. `stop()` on a shared runner only releases it
   (`release()`): it stops following the logs and is forgotten, and the
   container keeps running for its other runners. `stop(force: true)` stops it
-  for all. Runners of other containers stop as before (their `release()` does
-  nothing and returns `false`).
+  for all, by container ID (also after the runner was released). Runners of
+  other containers stop as before (their `release()` does nothing and
+  returns `false`).
+  - A released runner isn't running (`isRunning` is `false`), and its
+    `waitExit()` returns `null`, without an `exitCode`: its container may
+    still run, and its exit isn't followed anymore.
+  - `DockerHost.stopRunners()` releases shared runners (stops the others).
   - **Behavior change:** in 3.1.0 `stop()` stopped a reused container for all
     its runners; pass `force: true` for that now.
-  - Through a remote host, `release()` only drops the client's runner.
+  - Through a remote host, `release()` also releases the server's runner
+    (new server operation `release`). With an older server, it's logged and
+    only the client's runner is released.
 - **Removed when a process exits**:
   `DockerRunOptions.stopWhenProcessExits` (a `pid` on the Docker host
   machine): when a container is started (not when attached to), a detached
@@ -76,8 +94,18 @@ per test file, removed when the run ends.
   follow one shared container).
 - `PostgreSQLContainerConfig.serverPort`: the `port` of `settings`, else
   `postgresPort`, else 5432. `psql` commands run inside the container
-  (`runSQL`, `runSQLScript`, `psqlCMD`, the database methods) pass it, so a
-  server on another port works.
+  (`runSQL`, `runSQLScript`, `psqlCMD`, the database methods) pass it, and
+  the same host as the readiness check (the first `unix_socket_directories`
+  of `settings`), so a server on another port or socket works. MySQL
+  commands (`runSQL`, `mysqlCMD`, the database methods) pass the `socket` of
+  `settings`, if set.
+- **No passwords in logs**: the database commands run inside the containers
+  read the password from the container's environment (`POSTGRES_PASSWORD`,
+  `MYSQL_ROOT_PASSWORD`) instead of their command line, and the logged
+  command lines (`run`, `create`, `exec`, `command`, the server's requests)
+  have secret values redacted (`DockerHost.redactSecrets`: `*PASSWORD*=`,
+  `*PWD*=`, `*SECRET*=`, `*TOKEN*=`). The `docker inspect` JSON (with the
+  container's environment) is logged at `FINE`, redacted.
 - `PostgreSQLContainer.runSQLScript`: the temporary script name has a random
   part (runs from other processes can share the container).
 

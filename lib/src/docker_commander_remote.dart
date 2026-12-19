@@ -261,9 +261,11 @@ class DockerHostRemote extends DockerHost {
     outputReadyType ??= DockerHost.resolveOutputReadyType(
         stdoutReadyFunction, stderrReadyFunction);
 
-    // The server attached to an already running shared container, and
-    // follows its logs from that moment only (no replay of the startup
-    // output): ready at once, as on a local host.
+    // The server attached to an already running shared container. The
+    // ready functions run here, but the server's run has none (they can't
+    // be sent), so it follows the logs from that moment only (no replay of
+    // the startup output): ready at once, as a local run without ready
+    // functions. The database configs still wait for connections.
     if (isReused) {
       outputReadyType = OutputReadyType.startsReady;
     }
@@ -510,6 +512,41 @@ class DockerHostRemote extends DockerHost {
     return ok!;
   }
 
+  /// Releases the shared [runner] (see [DockerRunnerRemote.release]): asks
+  /// the server to release its runner, then stops syncing its output and
+  /// forgets it here.
+  ///
+  /// Returns whether the server released it. An older server, without the
+  /// `release` operation, answers with an error (404): logged, so the
+  /// leftover `docker logs --follow` on the server is explained.
+  Future<bool> _releaseRunner(DockerRunnerRemote runner) async {
+    var instanceID = runner.instanceID;
+    _runners.remove(instanceID);
+    _processes.remove(instanceID);
+
+    for (var c in runner._outputClients) {
+      c.stop();
+    }
+
+    bool? released;
+    try {
+      released = await _httpClient.getJSON('release',
+          parameters: {'instanceID': '$instanceID'}) as bool?;
+    } catch (e) {
+      _log.warning(
+          'Server error releasing runner $instanceID (older server, without '
+          'the `release` operation?): $e');
+    }
+
+    if (released == null) {
+      _log.warning("The server didn't release runner $instanceID (older "
+          'server, without the `release` operation?): it keeps following '
+          'the container logs until the container stops.');
+    }
+
+    return released ?? false;
+  }
+
   Future<bool> processWaitReady(int instanceID) async {
     var ok = await _httpClient.getJSON('wait_ready',
         parameters: {'instanceID': '$instanceID'}) as bool?;
@@ -631,16 +668,54 @@ class DockerRunnerRemote extends DockerProcessRemote implements DockerRunner {
   @override
   List<String> get ports => List.unmodifiable(_ports ?? []);
 
+  /// A shared runner stopped with [force] stops its container by ID (or
+  /// name): it also works after this runner was released (no longer
+  /// registered here nor on the server).
   @override
   Future<bool> stop({Duration? timeout, bool force = false}) {
-    if (isShared && !force) return release();
+    if (isShared) {
+      if (!force) return release();
+      var containerId = id;
+      return dockerHost.stopByName(
+          containerId != null && containerId.isNotEmpty
+              ? containerId
+              : containerName,
+          timeout: timeout);
+    }
     return dockerHost.stopByInstanceID(instanceID, timeout: timeout);
   }
 
-  /// Releasing through a remote host only drops this client's handle: the
-  /// server keeps following the container's logs until it stops.
+  bool _released = false;
+
+  /// Returns `true` if this shared runner was released (see [release]).
+  bool get isReleased => _released;
+
+  /// Releases this shared runner: the server releases its own runner (see
+  /// [DockerRunner.release]), and this client stops syncing its output and
+  /// forgets it. Afterwards it isn't running ([isRunning] `false`), and
+  /// [waitExit] returns `null`, without an [exitCode].
+  ///
+  /// A server without the `release` operation (older versions) keeps
+  /// following the container's logs until it stops: logged, and released
+  /// on this side anyway.
   @override
-  Future<bool> release() async => isShared;
+  Future<bool> release() async {
+    if (!isShared) return false;
+    if (_released) return true;
+    _released = true;
+
+    await dockerHost._releaseRunner(this);
+    return true;
+  }
+
+  @override
+  bool get isRunning => !_released && super.isRunning;
+
+  @override
+  Future<int?> waitExit({int? desiredExitCode, Duration? timeout}) async {
+    if (_released) return null;
+    return super.waitExit(desiredExitCode: desiredExitCode, timeout: timeout);
+  }
 
   @override
   String toString() {

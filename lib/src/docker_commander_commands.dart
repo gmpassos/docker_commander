@@ -211,7 +211,10 @@ abstract class DockerCMD {
     var json = process.stdout!.asString;
     if (isEmptyString(json, trim: true)) return null;
 
-    _log.info("Container `$name` inspect JSON:\n$json");
+    // At `fine`, redacted: the JSON includes the container's environment
+    // (database passwords...).
+    _log.fine(() =>
+        "Container `$name` inspect JSON:\n${DockerHost.redactSecrets(json)}");
 
     try {
       var inspect = parseJSON(json);

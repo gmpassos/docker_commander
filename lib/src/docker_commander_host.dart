@@ -245,6 +245,28 @@ abstract class DockerHost extends DockerCMDExecutor {
         restart: restart,
       ).merge(options);
 
+  /// Matches a secret assigned to a name containing `password`, `passwd`,
+  /// `pwd`, `secret` or `token` (any case): `POSTGRES_PASSWORD=x`,
+  /// `MYSQL_PWD=x`, `--password=x`, `PGPASSWORD="x"`. Group 1 is the name
+  /// and `=`, kept; the value (quoted, or up to a space, `&`, `;`, `,` or
+  /// quote) is replaced. See [redactSecrets].
+  static final RegExp _secretAssignmentPattern = RegExp(
+      r'''(\b[A-Za-z0-9_.-]*(?:password|passwd|pwd|secret|token)[A-Za-z0-9_.-]*=)("[^"]*"|'[^']*'|[^\s&;,"']+)''',
+      caseSensitive: false);
+
+  /// Matches a JSON property with such a name: `"password": "x"`.
+  static final RegExp _secretJSONPropertyPattern = RegExp(
+      r'''("[^"]*(?:password|passwd|pwd|secret|token)[^"]*"\s*:\s*)"[^"]*"''',
+      caseSensitive: false);
+
+  /// Returns [text] (a command line, or a request logged by the server)
+  /// with the values of secret assignments replaced by `***`, so logs
+  /// don't expose them (like the database passwords of the containers'
+  /// environment, or of the commands run inside them).
+  static String redactSecrets(String text) => text
+      .replaceAllMapped(_secretAssignmentPattern, (m) => '${m[1]}***')
+      .replaceAllMapped(_secretJSONPropertyPattern, (m) => '${m[1]}"***"');
+
   static OutputReadyType resolveOutputReadyType(
       OutputReadyFunction? stdoutReadyFunction,
       OutputReadyFunction? stderrReadyFunction) {
@@ -461,7 +483,8 @@ abstract class DockerHost extends DockerCMDExecutor {
 
     cmdArgs.add(containerInfos.image!);
 
-    _log.info('Service create[CMD]>\t${cmdArgs.join(' ')}');
+    _log.info(
+        'Service create[CMD]>\t${DockerHost.redactSecrets(cmdArgs.join(' '))}');
 
     var process = await command('service', cmdArgs);
     if (process == null) return null;
@@ -551,11 +574,20 @@ abstract class DockerHost extends DockerCMDExecutor {
   Future<bool> stopByName(String name, {Duration? timeout});
 
   /// Stops all [DockerRunner] returned by [getRunnersInstanceIDs].
+  ///
+  /// A shared runner ([DockerRunner.isShared]) is only released, as its
+  /// [DockerRunner.stop] does: its container may be in use by other
+  /// runners (other sessions or processes).
   Future<void> stopRunners() async {
     var instancesIDs = getRunnersInstanceIDs();
 
     for (var instanceID in instancesIDs) {
-      await stopByInstanceID(instanceID);
+      var runner = getRunnerByInstanceID(instanceID);
+      if (runner != null && runner.isShared) {
+        await runner.release();
+      } else {
+        await stopByInstanceID(instanceID);
+      }
     }
   }
 
@@ -665,14 +697,28 @@ abstract class DockerRunner extends DockerProcess {
   ///
   /// A [isShared] runner is only released (see [release]): the container
   /// keeps running for the other runners attached to it. Pass [force] to
-  /// really stop it, for all of them.
+  /// really stop it, for all of them: by its [id] (or name), so it also
+  /// works after this runner was released.
   Future<bool> stop({Duration? timeout, bool force = false}) {
-    if (isShared && !force) return release();
+    if (isShared) {
+      if (!force) return release();
+      var containerId = id;
+      return dockerHost.stopByName(
+          containerId != null && containerId.isNotEmpty
+              ? containerId
+              : containerName,
+          timeout: timeout);
+    }
     return dockerHost.stopByInstanceID(instanceID, timeout: timeout);
   }
 
   /// Releases this runner without stopping its container: stops following
   /// its output and forgets it. Returns `true` if released.
+  ///
+  /// A released runner isn't running ([isRunning] `false`) and its
+  /// [waitExit] returns `null`, without an [exitCode]: the container may
+  /// still be running for other runners, and its exit isn't followed
+  /// anymore.
   Future<bool> release();
 
   @override

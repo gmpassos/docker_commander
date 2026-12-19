@@ -237,7 +237,7 @@ class DockerHostLocal extends DockerHost {
 
     var cmdArgs = containerInfos.args!;
 
-    _log.info('create[CMD]>\t$dockerBinaryPath ${cmdArgs.join(' ')}');
+    _log.info('create[CMD]>\t$dockerBinaryPath ${_logArgs(cmdArgs)}');
 
     var process = await Process.start(dockerBinaryPath!, cmdArgs);
     var exitCode = await process.exitCode;
@@ -346,6 +346,12 @@ class DockerHostLocal extends DockerHost {
   }) async {
     outputAsLines ??= true;
 
+    // Before the defaults below: a run attaching to a shared container
+    // only checks the readiness of its output if the caller asked for it
+    // (see [_attachRunner]).
+    var hasReadyFunction =
+        stdoutReadyFunction != null || stderrReadyFunction != null;
+
     outputReadyType ??= DockerHost.resolveOutputReadyType(
         stdoutReadyFunction, stderrReadyFunction);
 
@@ -382,7 +388,8 @@ class DockerHostLocal extends DockerHost {
           outputLimit,
           stdoutReadyFunction,
           stderrReadyFunction,
-          outputReadyType);
+          outputReadyType,
+          hasReadyFunction: hasReadyFunction);
     }
 
     runOptions = defaultRunOptions.merge(runOptions);
@@ -406,7 +413,7 @@ class DockerHostLocal extends DockerHost {
       cmdArgs.addAll(imageArgs);
     }
 
-    _log.info('run[CMD]>\t$dockerBinaryPath ${cmdArgs.join(' ')}');
+    _log.info('run[CMD]>\t$dockerBinaryPath ${_logArgs(cmdArgs)}');
 
     var process = await Process.start(dockerBinaryPath!, cmdArgs);
 
@@ -500,7 +507,8 @@ class DockerHostLocal extends DockerHost {
       int? outputLimit,
       OutputReadyFunction stdoutReadyFunction,
       OutputReadyFunction stderrReadyFunction,
-      OutputReadyType outputReadyType) async {
+      OutputReadyType outputReadyType,
+      {required bool hasReadyFunction}) async {
     // Computed before the session label, so other sessions match it:
     var configHash =
         computeConfigHash(image, version, containerName, imageArgs, runOptions);
@@ -524,7 +532,8 @@ class DockerHostLocal extends DockerHost {
         stdoutReadyFunction,
         stderrReadyFunction,
         outputReadyType,
-        isReused: isReused);
+        isReused: isReused,
+        hasReadyFunction: hasReadyFunction);
 
     var deadline = DateTime.now().add(sharedContainerWaitTimeout);
     var retry = 0;
@@ -533,7 +542,12 @@ class DockerHostLocal extends DockerHost {
     // `created` container: a container that keeps exiting (a crash loop)
     // or never starts is reported as an error, not hidden by removing and
     // starting it again until the timeout.
-    var exitedRemoved = false;
+    //
+    // The ID of the stopped container this run removed (or is removing):
+    // only an exited container with ANOTHER ID means a new one crashed.
+    // The same ID seen again is the one being removed, by this run or by
+    // Docker itself (`--rm`), not a crash.
+    String? exitedRemovedId;
     var staleCreatedRemoved = false;
 
     // When this run first saw the current container `created` (see
@@ -576,9 +590,10 @@ class DockerHostLocal extends DockerHost {
               return attach(isReused: true);
             }
           case 'exited' || 'dead':
-            if (exitedRemoved) {
-              // Started again (by another run) since this run removed the
-              // stopped one, and stopped again: it fails on start.
+            if (exitedRemovedId != null && exitedRemovedId != state.id) {
+              // Another container, started (by this or another run) since
+              // this run removed the stopped one, and stopped too: it fails
+              // on start.
               throw StateError('Shared container `$name` exited '
                   '(exit code: ${state.exitCode}) after being started '
                   'again: it seems to fail on start.'
@@ -586,11 +601,20 @@ class DockerHostLocal extends DockerHost {
             }
             // Stopped but not removed (no `--rm`, or not yet): remove it to
             // free the name. By ID: a run may have replaced it meanwhile.
-            // Several runs may try it; only one succeeds.
+            // Several runs (and Docker, with `--rm`) may try it; only one
+            // succeeds. A failed removal is tried again on the next loop
+            // while the same container is there; once gone, the name is
+            // free (or taken by a new container).
             _log.info('Removing stopped shared container `$name` '
                 '(exit code: ${state.exitCode})');
-            await DockerCMD.removeContainer(this, state.id, force: true);
-            exitedRemoved = true;
+            var removed =
+                await DockerCMD.removeContainer(this, state.id, force: true);
+            if (!removed) {
+              _log.info('Stopped shared container `$name` (${state.id}) not '
+                  'removed by this run (already being removed?): '
+                  'checking it again');
+            }
+            exitedRemovedId = state.id;
           case 'created':
             if (createdSeenId != state.id) {
               createdSeenId = state.id;
@@ -708,7 +732,7 @@ class DockerHostLocal extends DockerHost {
       cmdArgs.addAll(imageArgs);
     }
 
-    _log.info('run[CMD]>\t$dockerBinaryPath ${cmdArgs.join(' ')}');
+    _log.info('run[CMD]>\t$dockerBinaryPath ${_logArgs(cmdArgs)}');
 
     var idFile = containerInfos.idFile!;
 
@@ -864,14 +888,25 @@ class DockerHostLocal extends DockerHost {
   /// The run that started the container follows its logs from the start,
   /// and waits for its output to be ready as a plain [run] does.
   ///
-  /// A run that attaches to a container already running follows its logs
-  /// from now on only (`--tail 0`) and counts as ready at once: replaying
-  /// the whole log for every attached runner, and buffering it again,
-  /// grows with every client (with `log_statement=all`, roughly
-  /// quadratically). Readiness of an attached container comes from
-  /// elsewhere: its Docker healthcheck, if any (see [_runShared]), and the
-  /// `initializeContainer` of its config (`pg_isready`, `mysqladmin ping`
-  /// for the database containers).
+  /// A run that attaches to a container already running doesn't keep its
+  /// past output: replaying the whole log into every attached runner's
+  /// buffer grows with every client (with `log_statement=all`, roughly
+  /// quadratically). Instead:
+  /// - Without ready functions ([hasReadyFunction] `false`): it follows the
+  ///   logs from now on only (`--tail 0`) and is ready at once.
+  /// - With ready functions: they are first checked against a one-shot
+  ///   snapshot of the logs since the container started (see
+  ///   [_isReadyInLogsSnapshot]), which is then dropped. If ready there,
+  ///   it follows from now on only (`--tail 0`), ready at once. Otherwise
+  ///   the container is still starting (the run that started it may still
+  ///   be waiting for its ready output): it follows the logs since the
+  ///   container started (`--since <State.StartedAt>`, only the startup
+  ///   output so far, and no gap between the snapshot and the follow), and
+  ///   is ready when its ready functions say so, as a plain [run].
+  ///
+  /// A Docker healthcheck, if any, is also waited on (see [_runShared]),
+  /// and the database configs check connections in their
+  /// `initializeContainer` (`pg_isready`, `mysqladmin ping`).
   Future<DockerRunner> _attachRunner(
       int instanceID,
       String containerName,
@@ -882,21 +917,50 @@ class DockerHostLocal extends DockerHost {
       OutputReadyFunction stdoutReadyFunction,
       OutputReadyFunction stderrReadyFunction,
       OutputReadyType outputReadyType,
-      {required bool isReused}) async {
+      {required bool isReused,
+      required bool hasReadyFunction}) async {
+    // For an attached run: follow from now on only (`--tail 0`), or since
+    // the container started (`--since`), see above.
+    var followFromNow = false;
+    String? followSince;
+
+    if (isReused) {
+      if (!hasReadyFunction) {
+        followFromNow = true;
+      } else {
+        var startedAt = await _containerStartedAt(containerName);
+        var ready = await _isReadyInLogsSnapshot(
+            containerName,
+            startedAt,
+            outputAsLines,
+            outputLimit,
+            stdoutReadyFunction,
+            stderrReadyFunction,
+            outputReadyType);
+        if (ready) {
+          followFromNow = true;
+        } else {
+          // Without a start time (inspect failed), the whole log: still
+          // correct, only more to read.
+          followSince = startedAt;
+        }
+      }
+
+      if (followFromNow) {
+        // Its past output isn't replayed: the ready functions would never
+        // see it (already checked, or none).
+        outputReadyType = OutputReadyType.startsReady;
+      }
+    }
+
     var cmdArgs = [
       'logs',
       '--follow',
-      // Only output from now on (see above):
-      if (isReused) ...['--tail', '0'],
+      if (followFromNow) ...['--tail', '0'],
+      if (followSince != null) ...['--since', followSince],
       containerName,
     ];
     _log.info('attach[CMD]>\t$dockerBinaryPath ${cmdArgs.join(' ')}');
-
-    if (isReused) {
-      // Its startup output isn't replayed: the ready functions would never
-      // see it.
-      outputReadyType = OutputReadyType.startsReady;
-    }
 
     var process = await Process.start(dockerBinaryPath!, cmdArgs);
 
@@ -948,10 +1012,109 @@ class DockerHostLocal extends DockerHost {
     if (!runner.isShared) return false;
 
     _runners.remove(runner.instanceID);
+    // Not kept until it expires as an exited process: a released runner has
+    // no exit time (see [DockerRunnerLocal.release]).
+    _processes.remove(runner.instanceID);
+
+    // Before killing its processes: their exit must read as a release, not
+    // as the container's exit.
+    runner._released = true;
     runner.process.kill();
+    runner._containerWaitProcess?.kill();
 
     _log.info('Runner released: $runner');
     return true;
+  }
+
+  /// The command arguments [args] joined for a log line, with secrets
+  /// redacted (see [DockerHost.redactSecrets]): `-e POSTGRES_PASSWORD=...`
+  /// of a `docker run`, `MYSQL_PWD=...` of a `docker exec`. Used by every
+  /// `[CMD]>` log line of this host.
+  static String _logArgs(List<String> args) =>
+      DockerHost.redactSecrets(args.join(' '));
+
+  /// Returns the `State.StartedAt` of the container [containerName], as
+  /// Docker gives it (RFC 3339, accepted by `docker logs --since`), or
+  /// `null` if it can't be inspected. Used by [_attachRunner].
+  Future<String?> _containerStartedAt(String containerName) async {
+    var result = await Process.run(dockerBinaryPath!, [
+      'container',
+      'inspect',
+      '--format',
+      '{{.State.StartedAt}}',
+      containerName,
+    ]);
+    if (result.exitCode != 0) return null;
+    var startedAt = '${result.stdout}'.trim();
+    return startedAt.isNotEmpty ? startedAt : null;
+  }
+
+  /// Returns `true` if the ready functions accept the output of the
+  /// container [containerName] so far: a one-shot `docker logs` (since
+  /// [since], its start time, if given), fed to throwaway [OutputStream]s
+  /// built like a runner's (same functions, line mode and limit), so a
+  /// function that looks at the stream's previous data (like PostgreSQL's)
+  /// works as on a followed log. The snapshot and the streams are dropped
+  /// afterwards: nothing of the past output stays in memory.
+  ///
+  /// Used by [_attachRunner] for a run attaching to a shared container.
+  Future<bool> _isReadyInLogsSnapshot(
+      String containerName,
+      String? since,
+      bool outputAsLines,
+      int? outputLimit,
+      OutputReadyFunction stdoutReadyFunction,
+      OutputReadyFunction stderrReadyFunction,
+      OutputReadyType outputReadyType) async {
+    if (outputReadyType == OutputReadyType.startsReady) return true;
+
+    var result = await Process.run(
+        dockerBinaryPath!,
+        [
+          'logs',
+          if (since != null) ...['--since', since],
+          containerName,
+        ],
+        // Bytes: decoded below as a runner does, per its line mode.
+        stdoutEncoding: null,
+        stderrEncoding: null);
+    if (result.exitCode != 0) return false;
+
+    var anyReadyCompleter = Completer<bool>();
+
+    OutputStream feed(OutputStreamType type, List<int> bytes,
+        OutputReadyFunction readyFunction) {
+      if (outputAsLines) {
+        var outputStream = OutputStream<String>(type, systemEncoding, true,
+            outputLimit ?? 1000, readyFunction, anyReadyCompleter);
+        if (bytes.isNotEmpty) {
+          outputStream.addLines(systemEncoding.decode(bytes));
+        }
+        return outputStream;
+      } else {
+        var outputStream = OutputStream<int>(type, systemEncoding, false,
+            outputLimit ?? 1024 * 128, readyFunction, anyReadyCompleter);
+        if (bytes.isNotEmpty) outputStream.addAll(bytes);
+        return outputStream;
+      }
+    }
+
+    var stdout = feed(OutputStreamType.stdout, result.stdout as List<int>,
+        stdoutReadyFunction);
+    var stderr = feed(OutputStreamType.stderr, result.stderr as List<int>,
+        stderrReadyFunction);
+
+    var ready = switch (outputReadyType) {
+      OutputReadyType.stdout => stdout.isReady,
+      OutputReadyType.stderr => stderr.isReady,
+      OutputReadyType.any => stdout.isReady || stderr.isReady,
+      OutputReadyType.startsReady => true,
+    };
+
+    stdout.dispose();
+    stderr.dispose();
+
+    return ready;
   }
 
   /// A hash of what defines a reusable container: [image], [version],
@@ -1040,7 +1203,7 @@ class DockerHostLocal extends DockerHost {
     stderrReadyFunction ??= (outputStream, data) => true;
 
     var cmdArgs = ['exec', containerName, command, ...args];
-    _log.info('docker exec [CMD]>\t$dockerBinaryPath ${cmdArgs.join(' ')}');
+    _log.info('docker exec [CMD]>\t$dockerBinaryPath ${_logArgs(cmdArgs)}');
 
     var process = await Process.start(dockerBinaryPath!, cmdArgs);
 
@@ -1109,7 +1272,7 @@ class DockerHostLocal extends DockerHost {
     stderrReadyFunction ??= (outputStream, data) => true;
 
     var cmdArgs = [command, ...args];
-    _log.info('docker command [CMD]>\t$dockerBinaryPath ${cmdArgs.join(' ')}');
+    _log.info('docker command [CMD]>\t$dockerBinaryPath ${_logArgs(cmdArgs)}');
 
     var process = await Process.start(dockerBinaryPath!, cmdArgs);
 
@@ -1444,16 +1607,90 @@ class DockerRunnerLocal extends DockerProcessLocal implements DockerRunner {
 
   String? get ip => _ip;
 
+  /// Set by [DockerHostLocal._releaseRunner], before it kills [process]:
+  /// its exit is then a release, not the container's exit (see
+  /// [_resolveExitCode]).
+  bool _released = false;
+
+  /// Returns `true` if this shared runner was released (see [release]).
+  bool get isReleased => _released;
+
+  /// For a shared runner: a `docker wait <id>`, started by [initialize].
+  /// [process] is a `docker logs --follow`, whose exit code is that of
+  /// `docker logs` (`0` when the container stops, whatever its exit code),
+  /// not the container's. `docker wait` prints the container's exit code
+  /// when it stops, also for a container removed on exit (`--rm`), which
+  /// can't be inspected afterwards. Killed on [release].
+  Process? _containerWaitProcess;
+
+  /// The STDOUT of [_containerWaitProcess]: the container's exit code.
+  Future<String>? _containerWaitOutput;
+
   @override
   Future<bool> initialize() async {
     var ok = await super.initialize();
 
     _id = await dockerHost._getContainerID(containerName, idFile);
 
+    if (isShared && !_released && _id != null && _id!.isNotEmpty) {
+      try {
+        var waitProcess =
+            await Process.start(dockerHost.dockerBinaryPath!, ['wait', _id!]);
+        _containerWaitProcess = waitProcess;
+        _containerWaitOutput =
+            waitProcess.stdout.transform(systemEncoding.decoder).join();
+        // Drained, so the process never blocks on a full pipe:
+        waitProcess.stderr.drain<void>();
+      } catch (e) {
+        _log.warning("Can't run `docker wait` for $containerName: $e");
+      }
+    }
+
     _ip = await DockerCMD.getContainerIP(dockerHost, id);
 
     return ok;
   }
+
+  /// For a shared runner, the exit code of the container, not of its
+  /// `docker logs --follow` [process] (see [_containerWaitProcess]):
+  /// - `null` if released (see [release]): the container may still run.
+  /// - Otherwise, waits for `docker wait` (the logs may end before the
+  ///   container does, e.g. if `docker logs` itself fails); if it fails,
+  ///   the container's `State.ExitCode`; if it can't be inspected either
+  ///   (already removed), the [processExitCode].
+  @override
+  Future<int?> _resolveExitCode(int processExitCode) async {
+    if (!isShared) return processExitCode;
+    if (_released) return null;
+
+    var waitProcess = _containerWaitProcess;
+    if (waitProcess != null) {
+      var waitExitCode = await waitProcess.exitCode;
+      if (_released) return null;
+      var output = await _containerWaitOutput;
+      var code = int.tryParse(output?.trim() ?? '');
+      if (waitExitCode == 0 && code != null) return code;
+    }
+
+    var containerId = _id;
+    if (containerId != null && containerId.isNotEmpty) {
+      var result = await Process.run(dockerHost.dockerBinaryPath!, [
+        'container',
+        'inspect',
+        '--format',
+        '{{.State.ExitCode}}',
+        containerId,
+      ]);
+      var code = int.tryParse('${result.stdout}'.trim());
+      if (result.exitCode == 0 && code != null) return code;
+    }
+
+    return processExitCode;
+  }
+
+  /// A released runner no longer follows its container: not running.
+  @override
+  bool get isRunning => !_released && super.isRunning;
 
   @override
   List<String> get ports => List.unmodifiable(_ports ?? []);
@@ -1469,12 +1706,27 @@ class DockerRunnerLocal extends DockerProcessLocal implements DockerRunner {
         DockerRunOptions.applyPortMappings(isReused ? null : _ports, mappings);
   }
 
+  /// A shared runner stopped with [force] stops its container by ID (or
+  /// name), not through [DockerHost.stopByInstanceID]: it also works after
+  /// this runner was released (no longer registered in its host).
   @override
   Future<bool> stop({Duration? timeout, bool force = false}) {
-    if (isShared && !force) return release();
+    if (isShared) {
+      if (!force) return release();
+      var containerId = id;
+      return dockerHost.stopByName(
+          containerId != null && containerId.isNotEmpty
+              ? containerId
+              : containerName,
+          timeout: timeout);
+    }
     return dockerHost.stopByInstanceID(instanceID, timeout: timeout);
   }
 
+  /// Releases this shared runner (see [DockerRunner.release]). Afterwards
+  /// it isn't running ([isRunning] `false`), and [waitExit] returns `null`
+  /// at once, without an [exitCode]: its container may still be running
+  /// for other runners, and its exit is no longer followed.
   @override
   Future<bool> release() => dockerHost._releaseRunner(this);
 
@@ -1521,7 +1773,7 @@ class DockerProcessLocal extends DockerProcess {
     process.exitCode.then((exitCode) async {
       await Future.wait(_outputsDone.map((c) => c.future))
           .timeout(Duration(seconds: 5), onTimeout: () => []);
-      _setExitCode(exitCode);
+      _setExitCode(await _resolveExitCode(exitCode));
     });
 
     var anyOutputReadyCompleter = Completer<bool>();
@@ -1535,8 +1787,27 @@ class DockerProcessLocal extends DockerProcess {
     return true;
   }
 
-  void _setExitCode(int exitCode) {
-    if (_exitCode != null) return;
+  /// The exit code to report for [process]'s exit code
+  /// [processExitCode]: the same, except for a shared runner (see
+  /// [DockerRunnerLocal._resolveExitCode]). `null` means no exit to report
+  /// (a released runner).
+  Future<int?> _resolveExitCode(int processExitCode) async => processExitCode;
+
+  /// Records the exit, with [exitCode] from [_resolveExitCode]. A `null`
+  /// [exitCode] (a released runner) completes [waitExit] with `null`,
+  /// without an [exitCode] or [exitTime].
+  void _setExitCode(int? exitCode) {
+    if (_exitCode != null || _exitCompleter.isCompleted) return;
+
+    if (exitCode == null) {
+      _log.info('RELEASED[instanceID: $instanceID]');
+      _exitCompleter.complete(null);
+      this.stdout?.getOutputStream().markReady();
+      this.stderr?.getOutputStream().markReady();
+      Future.delayed(Duration(seconds: 30), () => dispose());
+      return;
+    }
+
     _log.info('EXIT_CODE[instanceID: $instanceID]: $exitCode');
 
     _exitCode = exitCode;

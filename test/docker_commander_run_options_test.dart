@@ -508,6 +508,32 @@ void main() {
     });
   });
 
+  group('redactSecrets', () {
+    test('command lines', () {
+      expect(
+          DockerHost.redactSecrets('run -e POSTGRES_USER=postgres '
+              '-e POSTGRES_PASSWORD=s3cret -e MYSQL_ROOT_PASSWORD=x1 '
+              'postgres'),
+          equals('run -e POSTGRES_USER=postgres -e POSTGRES_PASSWORD=*** '
+              '-e MYSQL_ROOT_PASSWORD=*** postgres'));
+      expect(DockerHost.redactSecrets('env MYSQL_PWD=abc mysql -uroot'),
+          equals('env MYSQL_PWD=*** mysql -uroot'));
+      expect(DockerHost.redactSecrets('mysql --password=abc -e "SELECT 1"'),
+          equals('mysql --password=*** -e "SELECT 1"'));
+      expect(DockerHost.redactSecrets('export PGPASSWORD="a b"; psql'),
+          equals('export PGPASSWORD=***; psql'));
+      expect(DockerHost.redactSecrets('API_TOKEN=t&FOO=bar'),
+          equals('API_TOKEN=***&FOO=bar'));
+    });
+
+    test('JSON', () {
+      expect(
+          DockerHost.redactSecrets(
+              '{"user": "u", "password": "p", "Env": ["DB_SECRET=z"]}'),
+          equals('{"user": "u", "password": "***", "Env": ["DB_SECRET=***"]}'));
+    });
+  });
+
   group('database names', () {
     test('databaseNamePattern', () {
       for (var name in ['db', '_db', 'db_1', 'A' * 63]) {

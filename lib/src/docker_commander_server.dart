@@ -303,7 +303,7 @@ class DockerHostServer {
       var responseBody = _bodyToShortString(response);
 
       print(
-          '[SERVER]\tRESPONSE> responseStatus: ${request.response.statusCode} ; body: ${responseBody.length < 10 ? responseBody : responseBody.length} >> operation: $operation ; parameters: $requestParameters');
+          '[SERVER]\tRESPONSE> responseStatus: ${request.response.statusCode} ; body: ${responseBody.length < 10 ? responseBody : responseBody.length} >> operation: $operation ; parameters: ${DockerHost.redactSecrets('$requestParameters')}');
     }
 
     _setResponseCORS(request);
@@ -429,8 +429,10 @@ class DockerHostServer {
       ContentType? contentType,
       String body) async {
     if (operation != 'stdout' && operation != 'stderr') {
-      _log.info(
-          '[SERVER]\tPROCESS OPERATION>\t operation: $operation ; parameters: $parameters ; body: $body');
+      // Redacted: a `run` carries the container's environment (database
+      // passwords...).
+      _log.info(DockerHost.redactSecrets(
+          '[SERVER]\tPROCESS OPERATION>\t operation: $operation ; parameters: $parameters ; body: $body'));
     }
 
     if (operation == 'auth') {
@@ -470,6 +472,8 @@ class DockerHostServer {
         return _processWaitExit(request, parameters, parseJSON(body));
       case 'stop':
         return _processStop(request, parameters, parseJSON(body));
+      case 'release':
+        return _processRelease(request, parameters, parseJSON(body));
       case 'list-formulas':
         return _processListFormulas(request, parameters);
       case 'get-formulas-class-name':
@@ -910,6 +914,26 @@ class DockerHostServer {
       timeout: timeoutDuration,
     );
     return ok;
+  }
+
+  /// Releases the shared runner `instanceID` of a client
+  /// (`DockerRunnerRemote.release`): stops following its container's
+  /// logs and forgets it, leaving the container running (see
+  /// [DockerRunner.release]). Without this, the server would keep a
+  /// runner, and its `docker logs --follow`, for every client run until
+  /// the container stops. Returns `false` if there's no such runner, or it
+  /// isn't shared.
+  Future<bool> _processRelease(
+      HttpRequest request, Map<String, String> parameters, json) async {
+    if (_dockerHostLocal == null) return false;
+
+    var instanceID = _getParameterAsInt(parameters, json, 'instanceID');
+    if (instanceID == null) return false;
+
+    var runner = _dockerHostLocal!.getRunnerByInstanceID(instanceID);
+    if (runner == null) return false;
+
+    return runner.release();
   }
 
   Future<Map?> _processOutput(HttpRequest request, String type,

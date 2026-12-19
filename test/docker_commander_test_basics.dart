@@ -408,6 +408,32 @@ Future<void> doRunOptionsTests(
       expect(third.id, isNot(equals(first.id)));
     });
 
+    test('a shared runner: release, then stop(force: true)', () async {
+      var container = await dockerCommander.run(
+        'alpine',
+        imageArgs: ['sh', '-c', 'echo started; sleep 600'],
+        options: DockerRunOptions(reuse: true, labels: {
+          'docker_commander.test': 'release-${dockerCommander.session}'
+        }),
+      );
+      expect(container, isNotNull);
+      expect(container!.isShared, isTrue);
+      var name = container.name;
+
+      expect(await container.release(), isTrue);
+      expect(container.isRunning, isFalse);
+      expect(await container.waitExit(), isNull,
+          reason: 'a released runner reports no container exit');
+      expect(dockerCommander.dockerHost.getRunnersInstanceIDs(),
+          isNot(contains(container.instanceID)));
+      expect(await dockerCommander.isContainerRunning(name), isTrue);
+
+      // Stops it even though released (no longer a runner of the host):
+      expect(await container.stop(force: true, timeout: Duration(seconds: 1)),
+          isTrue);
+      expect(await dockerCommander.isContainerRunning(name), isFalse);
+    });
+
     test('getContainerIDByName matches the exact name', () async {
       var prefix = 'docker_commander_test-${dockerCommander.session}';
 

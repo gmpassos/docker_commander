@@ -90,9 +90,11 @@ Future<void> main() async {
       expect(second.isReused, isTrue);
       var name = first.name;
 
-      // An attached runner: released, the container keeps running.
+      // An attached runner: released, the container keeps running. A
+      // released runner reports no container exit:
       expect(await second.stop(), isTrue);
-      await second.waitExit();
+      expect(await second.waitExit(), isNull);
+      expect(second.runner.exitCode, isNull);
       expect(second.isRunning, isFalse);
       expect(await dc1.isContainerRunning(name), isTrue);
       expect(await first.runSQL('SELECT 1 AS one'), contains('one'));
@@ -304,8 +306,8 @@ Future<void> main() async {
       // The run that started it follows the logs from the start:
       expect(first.stdout!.asString, contains('first-marker'));
 
-      // Its ready function would never see the marker again: an attached
-      // runner is ready at once.
+      // Its ready function is checked against a snapshot of the logs (the
+      // marker is there), which isn't kept: ready at once.
       var second = await runAlpineShared(dc2,
           script: script,
           ready: (output, data) => '$data'.contains('first-marker'));
@@ -317,6 +319,123 @@ Future<void> main() async {
       expect(output, contains('tick'), reason: 'follows new output');
       expect(output, isNot(contains('first-marker')),
           reason: "doesn't replay the old output");
+    });
+
+    test('an attached runner waits for its ready output if not there yet',
+        () async {
+      var dc1 = await newCommander();
+      var dc2 = await newCommander();
+
+      // Ready only after 4 seconds:
+      const script = 'echo starting; sleep 4; echo ready-marker; sleep 600';
+      bool ready(OutputStream output, dynamic data) =>
+          '$data'.contains('ready-marker');
+
+      var sw = Stopwatch()..start();
+      var firstFuture = runAlpineShared(dc1, script: script, ready: ready);
+
+      // Attaches while the container runs, but before the ready output
+      // (the first run is still waiting for it):
+      String? name;
+      while (name == null && sw.elapsed < Duration(seconds: 20)) {
+        var names = await dc2.listContainersByLabel({testLabel: key});
+        if (names != null && names.isNotEmpty) {
+          name = names.first;
+        } else {
+          await Future.delayed(Duration(milliseconds: 100));
+        }
+      }
+      expect(name, isNotNull);
+      while (await docker(
+              ['container', 'inspect', '-f', '{{.State.Status}}', name!]) !=
+          'running') {
+        await Future.delayed(Duration(milliseconds: 100));
+      }
+      expect(sw.elapsed, lessThan(Duration(seconds: 3)));
+
+      var second = await runAlpineShared(dc2, script: script, ready: ready);
+      _log.info('Attached runner ready after ${sw.elapsedMilliseconds}ms');
+
+      expect(second.isReused, isTrue);
+      expect(second.runner.isReady, isTrue);
+      // Not ready at once: it waited for the ready output.
+      expect(sw.elapsed, greaterThanOrEqualTo(Duration(seconds: 4)));
+      expect(second.stdout!.asString, contains('ready-marker'));
+
+      var first = await firstFuture;
+      expect(first.isReused, isFalse);
+    });
+
+    test('an attached runner without ready functions is ready at once',
+        () async {
+      var dc1 = await newCommander();
+      var dc2 = await newCommander();
+
+      var first = await runAlpineShared(dc1, script: 'echo a; sleep 600');
+
+      var second = await dc2.run(
+        'alpine',
+        imageArgs: ['sh', '-c', 'echo a; sleep 600'],
+        options: DockerRunOptions(reuse: true, labels: {testLabel: key}),
+      );
+      expect(second!.isReused, isTrue);
+      expect(second.name, equals(first.name));
+      expect(second.runner.isReady, isTrue);
+      expect(second.stdout!.asString, isEmpty, reason: 'no replay');
+    });
+
+    test('stop(force: true) after a release stops the container', () async {
+      var dc = await newCommander();
+      var container = await runAlpineShared(dc);
+      var name = container.name;
+
+      expect(await container.stop(), isTrue, reason: 'released');
+      expect(await dc.isContainerRunning(name), isTrue);
+
+      expect(await container.stop(force: true, timeout: Duration(seconds: 1)),
+          isTrue);
+      expect(await dc.isContainerRunning(name), isFalse);
+    });
+
+    test('stopRunners releases shared runners, stops the others', () async {
+      var dc = await newCommander();
+
+      var shared = await runAlpineShared(dc);
+      var own = await dc.run(
+        'alpine',
+        imageArgs: ['sh', '-c', 'echo started; sleep 600'],
+        options: DockerRunOptions(labels: {testLabel: key}),
+      );
+
+      await dc.dockerHost.stopRunners();
+
+      expect(await dc.isContainerRunning(shared.name), isTrue,
+          reason: 'shared: only released');
+      expect(shared.isRunning, isFalse);
+      expect(await shared.waitExit(), isNull);
+
+      expect(await own!.waitExit(), isNotNull);
+      expect(await dc.isContainerRunning(own.name), isFalse);
+    });
+
+    test("exit code of a shared runner is the container's", () async {
+      var dc = await newCommander();
+
+      // Removed on exit (`--rm`, the default): the code comes from
+      // `docker wait`, not from the removed container.
+      var container =
+          await runAlpineShared(dc, script: 'echo started; sleep 1; exit 3');
+      expect(await container.waitExit(), equals(3));
+      expect(container.runner.exitCode, equals(3));
+
+      // A container still running isn't reported as exited when the logs
+      // process ends for another reason (here, a release):
+      var other = await runAlpineShared(dc, script: 'echo other; sleep 600');
+      expect(await other.release(), isTrue);
+      expect(
+          await other.runner.waitExit(timeout: Duration(seconds: 5)), isNull);
+      expect(other.runner.exitCode, isNull);
+      expect(await dc.isContainerRunning(other.name), isTrue);
     });
 
     test('stopWhenProcessExits never removes a newer same-named container',
@@ -469,6 +588,77 @@ Future<void> main() async {
           isTrue);
       expect(await c.runSQL('SELECT 1 AS one'), contains('one'));
       expect(await c.listDatabases(), contains('postgres'));
+    });
+
+    /// Runs [body] and returns the messages logged meanwhile (any logger,
+    /// any level).
+    Future<List<String>> captureLogs(Future<void> Function() body) async {
+      var messages = <String>[];
+      var subscription =
+          Logger.root.onRecord.listen((r) => messages.add(r.message));
+      try {
+        await body();
+      } finally {
+        await subscription.cancel();
+      }
+      return messages;
+    }
+
+    test('PostgreSQL: socket moved by settings; no password in logs', () async {
+      const password = 'pg-S3cret-7f1d';
+
+      var logs = await captureLogs(() async {
+        var c = await PostgreSQLContainerConfig(
+          ephemeral: true,
+          pgPassword: password,
+          // The first socket in another directory, and no TCP. The image's
+          // entrypoint only knows the default directory: kept second.
+          settings: {
+            'unix_socket_directories': '/tmp,/var/run/postgresql',
+            'listen_addresses': '',
+          },
+        ).run(dockerCommander);
+
+        // Without the default socket, a command that doesn't follow the
+        // settings (no `-h /tmp`) fails:
+        expect(
+            await c.execAndWaitExit(
+                'sh', ['-c', 'rm /var/run/postgresql/.s.PGSQL.5432']),
+            equals(0));
+
+        expect(await c.runSQL('SELECT 1 AS one'), contains('one'));
+        expect(await c.psqlCMD('SELECT 2 AS two'), contains('two'));
+        expect(await c.createDatabase('db_s'), isTrue);
+        expect(await c.listDatabases(), contains('db_s'));
+        expect(
+            await c.runSQLScript('CREATE TABLE t (id int);', database: 'db_s'),
+            isNotNull);
+        expect(await c.dropDatabase('db_s'), isTrue);
+      });
+
+      expect(logs, isNotEmpty);
+      expect(logs.where((m) => m.contains(password)), isEmpty);
+    });
+
+    test('MySQL: socket moved by settings; no password in logs', () async {
+      const password = 'my-S3cret-9c2e';
+
+      var logs = await captureLogs(() async {
+        var c = await MySQLContainerConfig(
+          ephemeral: true,
+          dbPassword: password,
+          settings: {'socket': '/tmp/mysqld-test.sock'},
+        ).run(dockerCommander);
+
+        expect(await c.listDatabases(), contains('mydb'));
+        expect(await c.createDatabase('db_s'), isTrue);
+        expect(await c.runSQL('SELECT 7 AS seven', database: 'db_s'),
+            contains('7'));
+        expect(await c.dropDatabase('db_s'), isTrue);
+      });
+
+      expect(logs, isNotEmpty);
+      expect(logs.where((m) => m.contains(password)), isEmpty);
     });
 
     test('MySQL: port from settings', () async {

@@ -316,13 +316,16 @@ class PostgreSQLContainerConfig
   int get serverPort =>
       int.tryParse(settings?['port']?.trim() ?? '') ?? postgresPort ?? 5432;
 
-  /// Where `pg_isready` connects inside the container: the first directory
-  /// of `unix_socket_directories` in [settings], else the image's default
-  /// (`/var/run/postgresql`); `127.0.0.1` (TCP) only if [settings] turn
-  /// the Unix sockets off (an empty `unix_socket_directories`).
+  /// Where the commands run inside the container (`pg_isready`, `psql`)
+  /// connect (their `-h`): the first directory of `unix_socket_directories`
+  /// in [settings], else the image's default (`/var/run/postgresql`);
+  /// `127.0.0.1` (TCP) only if [settings] turn the Unix sockets off (an
+  /// empty `unix_socket_directories`).
   /// A Unix socket doesn't depend on `listen_addresses`, which may leave
-  /// out `127.0.0.1`. Used by [PostgreSQLContainer.waitReadyForConnections].
-  String get _readinessHost {
+  /// out `127.0.0.1`. Used by [PostgreSQLContainer.waitReadyForConnections]
+  /// and every `psql` of [PostgreSQLContainer], so they all reach the
+  /// server the same way.
+  String get _connectionHost {
     var directories = settings?['unix_socket_directories'];
     if (directories == null) return '/var/run/postgresql';
 
@@ -416,7 +419,7 @@ class PostgreSQLContainer extends DockerContainer {
   /// - On the server's port ([PostgreSQLContainerConfig.serverPort], which
   ///   the `port` of the config's settings can set).
   /// - Through the Unix socket, so it doesn't depend on `listen_addresses`
-  ///   (see [PostgreSQLContainerConfig._readinessHost]).
+  ///   (see [PostgreSQLContainerConfig._connectionHost]).
   /// - Only once the image's entrypoint handed over to the server (see
   ///   [_entrypointDoneCondition]): the temporary server of the first-time
   ///   setup listens on the same socket, but isn't the server that stays.
@@ -429,7 +432,7 @@ class PostgreSQLContainer extends DockerContainer {
           'pg_isready -q -h "\$1" -p "\$2" -U "\$3" -d "\$4" && '
               '$_entrypointDoneCondition',
           'sh',
-          config._readinessHost,
+          config._connectionHost,
           '${config.serverPort}',
           config.pgUser,
           config.pgDatabase,
@@ -492,24 +495,16 @@ class PostgreSQLContainer extends DockerContainer {
   /// unaligned, tuples-only output (one row per line), or `null` on error.
   /// Used by the database management methods.
   Future<String?> _psqlExec(String sql, {String? database}) async {
-    var process = await exec('env', [
-      'PGPASSWORD=${config.pgPassword}',
-      'psql',
+    var process = await exec('sh', [
+      ..._psqlShellArgs(database != null
+          ? _checkDatabaseName(database, 'database')
+          : config.pgDatabase),
       '-X',
       '-q',
       '-A',
       '-t',
       '-v',
       'ON_ERROR_STOP=1',
-      // The socket is named after the port (see `serverPort`):
-      '-p',
-      '${config.serverPort}',
-      '-U',
-      config.pgUser,
-      '-d',
-      database != null
-          ? _checkDatabaseName(database, 'database')
-          : config.pgDatabase,
       '-c',
       sql,
     ]);
@@ -518,6 +513,30 @@ class PostgreSQLContainer extends DockerContainer {
     var stdout = await process.waitStdout(desiredExitCode: 0);
     return stdout?.asString;
   }
+
+  /// The `sh` arguments (after `sh` itself) that run `psql` connected to
+  /// [database], followed by the `psql` arguments added by the caller:
+  /// - The same host and port as [waitReadyForConnections] (see
+  ///   [PostgreSQLContainerConfig._connectionHost]; the socket is named
+  ///   after the port), so the settings that move the socket or the port
+  ///   move every command too.
+  /// - The password read inside the container from its
+  ///   `POSTGRES_PASSWORD` (set by the config): it's never in the command
+  ///   line, which is logged.
+  /// Used by [_psqlExec] and [runSQLScript].
+  List<String> _psqlShellArgs(String database) => [
+        '-c',
+        r'PGPASSWORD="$POSTGRES_PASSWORD" exec psql "$@"',
+        'psql',
+        '-h',
+        config._connectionHost,
+        '-p',
+        '${config.serverPort}',
+        '-U',
+        config.pgUser,
+        '-d',
+        database,
+      ];
 
   /// Runs a SQL. Note that [sqlInline] should be a inline [String], without line-breaks (`\n`).
   ///
@@ -548,18 +567,10 @@ class PostgreSQLContainer extends DockerContainer {
     if (!await _putScript(path, sql)) return null;
 
     try {
-      var process = await exec('env', [
-        'PGPASSWORD=${config.pgPassword}',
-        'psql',
+      var process = await exec('sh', [
+        ..._psqlShellArgs(db),
         '-v',
         'ON_ERROR_STOP=1',
-        // The socket is named after the port (see `serverPort`):
-        '-p',
-        '${config.serverPort}',
-        '-U',
-        config.pgUser,
-        '-d',
-        db,
         '-f',
         path,
       ]);
@@ -638,9 +649,12 @@ class PostgreSQLContainer extends DockerContainer {
       cmdQuoted = '"$cmd2"';
     }
 
+    // The same connection as `_psqlShellArgs` (host, port, and the
+    // password from the container's environment, not in the script).
+    // The host is a path or an IP without quotes (see `_connectionHost`).
     var script = '''#!/bin/bash
-export PGPASSWORD="${config.pgPassword}";
-psql -p ${config.serverPort} -U ${config.pgUser} -d $db -c $cmdQuoted
+export PGPASSWORD="\$POSTGRES_PASSWORD";
+psql -h '${config._connectionHost}' -p ${config.serverPort} -U ${config.pgUser} -d $db -c $cmdQuoted
 ''';
 
     var process = await execShell(script);
@@ -814,6 +828,16 @@ class MySQLContainerConfig extends DockerContainerConfig<MySQLContainer> {
   MySQLContainer? instantiateDockerContainer(DockerRunner runner) =>
       MySQLContainer(this, runner);
 
+  /// The Unix socket the commands run inside the container (`mysqladmin`,
+  /// `mysql`) connect to: the `socket` of [settings], or empty for the
+  /// client's default (the image's). Without quotes, so it fits in a
+  /// single-quoted shell word. Used by every command of [MySQLContainer],
+  /// so they all reach the server the same way.
+  String get _socket => (settings?['socket'] ?? '')
+      .trim()
+      .replaceAll("'", '')
+      .replaceAll('"', '');
+
   /// Waits until the server accepts connections (see
   /// [MySQLContainer.waitReadyForConnections]), for a container just
   /// started and for one attached to (see [DockerRunOptions.reuse]), then
@@ -863,17 +887,16 @@ class MySQLContainer extends DockerContainer {
   Future<bool> waitReadyForConnections(
           {Duration timeout = defaultReadyForConnectionsTimeout}) =>
       _waitUntilReady(this, () async {
-        var socket = config.settings?['socket']?.trim() ?? '';
-
-        // The values are positional parameters: no quoting needed.
+        // The socket is a positional parameter: no quoting needed. The
+        // password comes from the container's environment, never from
+        // the command line, which is logged.
         var exitCode = await execAndWaitExit('sh', [
           '-c',
-          // `${2:+...}`: the socket option only if set.
-          'MYSQL_PWD="\$1" mysqladmin ping --silent -uroot '
-              '\${2:+"--socket=\$2"} && $_entrypointDoneCondition',
+          // `${1:+...}`: the socket option only if set.
+          'MYSQL_PWD="\$MYSQL_ROOT_PASSWORD" mysqladmin ping --silent -uroot '
+              '\${1:+"--socket=\$1"} && $_entrypointDoneCondition',
           'sh',
-          config.dbPassword,
-          socket,
+          config._socket,
         ]);
         return exitCode == 0;
       }, timeout);
@@ -944,11 +967,17 @@ class MySQLContainer extends DockerContainer {
   /// column names, one row per line, or `null` on error.
   /// Used by the database management methods.
   Future<String?> _mysqlExec(String sql, {String? database}) async {
-    var process = await exec('env', [
-      // Not in the arguments, where `mysql` warns about it:
-      'MYSQL_PWD=${config.dbPassword}',
+    var socket = config._socket;
+    var process = await exec('sh', [
+      '-c',
+      // The password from the container's environment (set by the config):
+      // never in the command line, which is logged (and where `mysql`
+      // warns about it).
+      r'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" exec mysql "$@"',
       'mysql',
       '-uroot',
+      // The same socket as `waitReadyForConnections`:
+      if (socket.isNotEmpty) '--socket=$socket',
       '--batch',
       '--skip-column-names',
       if (database != null) ...['-D', _checkDatabaseName(database, 'database')],
@@ -1003,8 +1032,14 @@ class MySQLContainer extends DockerContainer {
       cmdQuoted = '"$cmd2"';
     }
 
+    // The same connection as `_mysqlExec`: the socket of the settings, and
+    // the password from the container's environment (not in the script).
+    var socket = config._socket;
+    var socketArg = socket.isNotEmpty ? "--socket='$socket' " : '';
+
     var script = '''#!/bin/bash
-/usr/bin/mysql -D $db --password=${config.dbPassword} -e $cmdQuoted
+export MYSQL_PWD="\$MYSQL_ROOT_PASSWORD";
+/usr/bin/mysql $socketArg-D $db -e $cmdQuoted
 ''';
 
     var process = await execShell(script);
