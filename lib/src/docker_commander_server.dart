@@ -716,12 +716,28 @@ class DockerHostServer {
   }
 
   /// Parses the `options` parameter: a JSON [DockerRunOptions].
+  ///
+  /// [DockerRunOptions.stopWhenProcessExits] is dropped (with a warning):
+  /// the `pid` is of the client's machine, yet the watcher would run here
+  /// and remove the container once no process of THIS machine has that
+  /// `pid` (a bogus one: about a second after the start). The client
+  /// ([DockerHostRemote]) already refuses it; this guards against any other
+  /// client sending it.
   DockerRunOptions? _parseRunOptions(Map<String, String> parameters, json) {
     String? optionsEncoded = _getParameter(parameters, json, 'options');
     if (isEmptyString(optionsEncoded, trim: true)) return null;
 
     var optionsJson = parseJSON(optionsEncoded);
-    return optionsJson is Map ? DockerRunOptions.fromJson(optionsJson) : null;
+    if (optionsJson is! Map) return null;
+
+    if (optionsJson['stopWhenProcessExits'] != null) {
+      _log.warning('Ignoring `stopWhenProcessExits` '
+          '(${optionsJson['stopWhenProcessExits']}) sent by a client: the '
+          'process must be on the Docker host machine');
+      optionsJson = {...optionsJson}..remove('stopWhenProcessExits');
+    }
+
+    return DockerRunOptions.fromJson(optionsJson);
   }
 
   Future<Map?> _processRun(

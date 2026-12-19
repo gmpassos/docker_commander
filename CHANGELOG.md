@@ -92,8 +92,12 @@ per test file, removed when the run ends.
     `outputLimit` per stream, where the startup output is, so a long log
     can't push the ready lines out of the server runner's buffer before the
     client's first sync; each stream has its own head, so a noisy stream
-    doesn't hide the other's ready line) and follows it from there, and
-    answers
+    doesn't hide the other's ready line; once one head is full, the other
+    stream is read for at most 1 MiB or 2s,
+    `DockerHostLocal.logsHeadReadAfterHeadFullLimit` / `...Timeout`, so a
+    quiet STDOUT doesn't make a multi-GB STDERR log, as PostgreSQL's, be read
+    to its end on every attach; past it, the replay is truncated) and
+    follows it from there, and answers
     `replaysStartupOutput`, so the client's ready functions check (and wait
     for) the startup output, as a local attached run does. An older server
     ignores it (and doesn't answer it): the client's attached runner is
@@ -125,11 +129,21 @@ per test file, removed when the run ends.
   process that spawned it, also when killed (`kill -9`). macOS/Linux: a
   `sh` loop on `kill -0`; Windows: a PowerShell loop on `Get-Process`.
   `DockerHostLocal.spawnContainerReaper`.
-  - Not a Docker argument; part of the config hash (runs of other processes
-    get other containers), of `toJson` / `fromJson` and of the console
-    properties (`stop-when-process-exits`).
+  - Not a Docker argument; part of `toJson` / `fromJson` and of the console
+    properties (`stop-when-process-exits`). Part of the config hash only
+    without a container name (runs of other processes get other
+    containers). With an explicit name (one container per name) it isn't,
+    so a new process reusing the name isn't refused as "another
+    configuration": it attaches to the running container, still removed
+    with the process that started it (label
+    `DockerRunOptions.labelStopWhenProcessExits`). If that process no longer
+    exists (its watcher not done yet, or its removal failed), the run
+    removes the container itself and starts a new one, instead of attaching
+    to a container about to be removed (`DockerHostLocal.isProcessRunning`).
   - A remote host refuses it (`ArgumentError`): the `pid` would be of another
-    machine.
+    machine. The server also ignores it (logging a warning) in the options
+    of a `run` / `create` request, so another client can't make it remove
+    a container started there.
 - **Readiness**: `PostgreSQLContainer.waitReadyForConnections` (`pg_isready`)
   and `MySQLContainer.waitReadyForConnections` (`mysqladmin ping`), through
   the Unix socket inside the container (independent of `listen_addresses` /

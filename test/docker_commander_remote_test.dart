@@ -1,10 +1,12 @@
 @Timeout(Duration(minutes: 2))
 @TestOn('vm')
 import 'dart:async';
-import 'dart:io';
+import 'dart:convert';
+import 'dart:io' hide HttpClient;
 
 import 'package:docker_commander/docker_commander_vm.dart';
 import 'package:logging/logging.dart';
+import 'package:mercury_client/mercury_client.dart';
 import 'package:test/test.dart';
 
 import 'docker_commander_test_basics.dart';
@@ -299,6 +301,116 @@ Future<void> main() async {
         await dc1.close();
       }
     });
+
+    test(
+        'an attached remote runner: a quiet STDOUT bounds the read of a '
+        'large STDERR log', () async {
+      var listenPort = await preSetup();
+      var dc1 = DockerCommander(remoteHost(listenPort));
+      await dc1.initialize();
+      var dc2 = DockerCommander(remoteHost(listenPort));
+      await dc2.initialize();
+
+      var label = 'remote-large-stderr-${dc1.session}';
+
+      // As PostgreSQL logs: the ready line on STDOUT, then a large log on
+      // STDERR (~2 MiB, past the 1 MiB bound), then one more STDOUT line.
+      // STDOUT's head never fills: without a bound, the whole log would be
+      // read on every attach.
+      Future<DockerContainer?> runShared(DockerCommander dc,
+              {OutputReadyFunction? stdoutReadyFunction}) =>
+          dc.run(
+            'alpine',
+            imageArgs: [
+              'sh',
+              '-c',
+              'echo ready-marker; '
+                  'seq 1 200000 | sed "s/^/err-line-/" >&2; '
+                  'echo late-marker; sleep 600'
+            ],
+            options: DockerRunOptions(
+                reuse: true, labels: {'docker_commander.test': label}),
+            stdoutReadyFunction: stdoutReadyFunction,
+          );
+
+      DockerContainer? first;
+      DockerContainer? second;
+      try {
+        first = await runShared(dc1);
+        expect(first!.isReused, isFalse);
+
+        // The whole log written before the second client attaches:
+        var deadline = DateTime.now().add(Duration(seconds: 30));
+        while (DateTime.now().isBefore(deadline)) {
+          var logs = await Process.run('docker', ['logs', first.id!]);
+          if ('${logs.stdout}'.contains('late-marker')) break;
+          await Future.delayed(Duration(milliseconds: 200));
+        }
+
+        second = await runShared(dc2,
+                stdoutReadyFunction: (output, data) =>
+                    '$data'.contains('ready-marker'))
+            .timeout(Duration(seconds: 30));
+        expect(second!.isReused, isTrue);
+        var output = second.stdout!.asString;
+        expect(output, contains('ready-marker'));
+        // The read stopped at the bound (STDERR's head full, then 1 MiB),
+        // before the end of the log: the last STDOUT line isn't replayed
+        // (nor followed: it was written before the attach).
+        expect(output, isNot(contains('late-marker')));
+      } finally {
+        await (first ?? second)
+            ?.stop(force: true, timeout: Duration(seconds: 1));
+        await dc2.close();
+        await dc1.close();
+      }
+    });
+
+    test('the server ignores a client\'s stopWhenProcessExits', () async {
+      var listenPort = await preSetup();
+      // Initializes the server's local host:
+      var dockerCommander = DockerCommander(remoteHost(listenPort));
+      await dockerCommander.initialize();
+
+      // A process that no longer exists: a watcher for it would remove the
+      // container about a second after its start.
+      var gone = await Process.start('true', []);
+      await gone.exitCode;
+
+      // A client that doesn't refuse it (`DockerHostRemote` does), sending
+      // the `run` request as `DockerHostRemote` does:
+      var baseURL = 'http://localhost:$listenPort/';
+      var auth = await HttpClient(baseURL)
+          .getJSON('/auth', authorization: BasicCredential('admin', '123'));
+      var client = HttpClient(baseURL)
+        ..authorization =
+            Authorization.fromCredential(BearerCredential.fromJSONToken(auth)!);
+
+      var label = 'remote-stop-when-${dockerCommander.session}';
+      var response = await client.getJSON('run', parameters: {
+        'image': 'alpine',
+        'imageArgs': jsonEncode(['sh', '-c', 'echo started; sleep 600']),
+        'cleanContainer': 'true',
+        'options': jsonEncode({
+          'stopWhenProcessExits': gone.pid,
+          'labels': {'docker_commander.test': label},
+        }),
+        'outputAsLines': 'true',
+      }) as Map?;
+      expect(response, isNotNull);
+      var id = response!['id'] as String;
+
+      try {
+        // The watcher checks every second:
+        await Future.delayed(Duration(seconds: 4));
+        var state = await Process.run(
+            'docker', ['container', 'inspect', '-f', '{{.State.Running}}', id]);
+        expect('${state.stdout}'.trim(), equals('true'));
+      } finally {
+        await Process.run('docker', ['rm', '-f', id]);
+        await dockerCommander.close();
+      }
+    }, testOn: '!windows');
 
     test('a failed request logs no secrets', () async {
       const secret = 'remote-S3cret-41ab';

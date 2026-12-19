@@ -780,6 +780,85 @@ Future<void> main() async {
           equals(newer!.id));
     }, testOn: '!windows');
 
+    /// Runs a shared `alpine` container named [name], removed when the
+    /// process [watchedPid] exits.
+    Future<DockerContainer?> runNamedWatched(
+            DockerCommander dc, String name, int watchedPid) =>
+        dc.run(
+          'alpine',
+          containerName: name,
+          imageArgs: ['sh', '-c', 'echo started; sleep 600'],
+          options: DockerRunOptions(
+              reuse: true,
+              stopWhenProcessExits: watchedPid,
+              labels: {testLabel: key}),
+        );
+
+    test(
+        'explicit name, another process (running): attaches instead of '
+        'refusing it', () async {
+      var dc1 = await newCommander();
+      var dc2 = await newCommander();
+      var name = 'docker_commander-test-$key';
+
+      // Two processes, as two consecutive `dart test` runs would be:
+      var owner = await Process.start('sleep', ['60']);
+      var other = await Process.start('sleep', ['60']);
+
+      try {
+        var first = await runNamedWatched(dc1, name, owner.pid);
+        expect(first!.isReused, isFalse);
+
+        // The `pid` isn't part of the configuration with an explicit name:
+        var second = await runNamedWatched(dc2, name, other.pid);
+        expect(second!.isReused, isTrue);
+        expect(second.id, equals(first.id));
+        expect(await dc2.isContainerRunning(name), isTrue);
+      } finally {
+        owner.kill();
+        other.kill();
+        await owner.exitCode;
+        await other.exitCode;
+      }
+    }, testOn: '!windows');
+
+    test(
+        'explicit name, another process (gone): removes its container and '
+        'starts a new one', () async {
+      var dc1 = await newCommander();
+      var dc2 = await newCommander();
+      var name = 'docker_commander-test-$key';
+
+      var owner = await Process.start('sleep', ['60']);
+      var other = await Process.start('sleep', ['60']);
+
+      try {
+        var first = await runNamedWatched(dc1, name, owner.pid);
+        expect(first!.isReused, isFalse);
+
+        // The previous process exits: its container is still there (its
+        // watcher checks every second), about to be removed. Not attached
+        // to (it would be removed under this run): replaced.
+        owner.kill();
+        await owner.exitCode;
+
+        var second = await runNamedWatched(dc2, name, other.pid);
+        expect(second!.isReused, isFalse);
+        expect(second.id, isNot(equals(first.id)));
+
+        // The previous process's watcher doesn't remove the new one:
+        await Future.delayed(Duration(seconds: 3));
+        expect(await dc2.isContainerRunning(name), isTrue);
+        expect(await docker(['container', 'inspect', '-f', '{{.Id}}', name]),
+            equals(second.id));
+      } finally {
+        owner.kill();
+        other.kill();
+        await owner.exitCode;
+        await other.exitCode;
+      }
+    }, testOn: '!windows');
+
     /// Starts `docker_commander_reaper_child.dart`, which starts a container
     /// with `stopWhenProcessExits` set to its own `pid`. Returns the
     /// child process, the container name and the child `pid`.

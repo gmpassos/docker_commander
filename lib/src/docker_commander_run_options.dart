@@ -19,6 +19,12 @@ class DockerRunOptions {
   /// See [reuse].
   static const String labelConfigHash = 'docker_commander.config_hash';
 
+  /// Label with the [stopWhenProcessExits] `pid` of a reusable container
+  /// (see [reuse]): another run with the same explicit name checks whether
+  /// that process still exists before attaching to it.
+  static const String labelStopWhenProcessExits =
+      'docker_commander.stop_when_process_exits';
+
   /// Mapped ports, as `hostPort:containerPort` (or `ip:hostPort:containerPort`).
   ///
   /// A host port of `0` publishes the container port on a free host port
@@ -169,8 +175,15 @@ class DockerRunOptions {
   ///
   /// A typical use is `pid` (from `dart:io`): a container shared by all
   /// the test files of a `dart test` run (which runs them in one process),
-  /// removed when the run ends. With [reuse], it's part of the reused
-  /// container's identity: runs from different processes don't share it.
+  /// removed when the run ends. With [reuse] and no container name, it's
+  /// part of the reused container's identity: runs from different
+  /// processes don't share it. With [reuse] and an explicit container name
+  /// (one container per name), it isn't: a run attaches to the running
+  /// container with that name, started for another process, without
+  /// watching its own `pid` (the container is removed when the process
+  /// that started it exits). If that process no longer exists, the
+  /// container is about to be removed by its watcher (or its removal
+  /// failed): the run removes it itself and starts a new one.
   ///
   /// Only for a local host: a remote host refuses it (the `pid` would be of
   /// another machine).

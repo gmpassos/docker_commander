@@ -545,8 +545,17 @@ class DockerHostLocal extends DockerHost {
     // [DockerRunOptions.stopWhenProcessExits] watcher, or an explicit
     // `stop(force: true)`. A session label given by the caller (a remote
     // client sends its own) is dropped too.
-    runOptions = _withoutSessionLabel(runOptions).merge(DockerRunOptions(
-        labels: {DockerRunOptions.labelConfigHash: configHash}));
+    //
+    // The `stopWhenProcessExits` label (added after the hash, like the
+    // config hash one) lets a later run with the same explicit name see
+    // which process this container is removed with (see below).
+    var stopWhenProcessExits = runOptions.stopWhenProcessExits;
+    runOptions =
+        _withoutSessionLabel(runOptions).merge(DockerRunOptions(labels: {
+      DockerRunOptions.labelConfigHash: configHash,
+      if (stopWhenProcessExits != null)
+        DockerRunOptions.labelStopWhenProcessExits: '$stopWhenProcessExits',
+    }));
 
     var imageResolved = DockerHost.resolveImage(image, version);
 
@@ -622,7 +631,6 @@ class DockerHostLocal extends DockerHost {
             await DockerRunnerLocal._startContainerWait(this, containerId, name)
           );
 
-          var stopWhenProcessExits = runOptions.stopWhenProcessExits;
           if (stopWhenProcessExits != null) {
             await spawnContainerReaper(
                 dockerBinaryPath!, stopWhenProcessExits, containerId);
@@ -639,7 +647,30 @@ class DockerHostLocal extends DockerHost {
               'expected: `$configHash`)');
         }
 
-        switch (state.status) {
+        // With an explicit name, the container may have been started for
+        // another process (its `stopWhenProcessExits` isn't part of the
+        // config hash then, see [computeConfigHash]). If that process no
+        // longer exists, its watcher is about to remove the container (or
+        // failed to): attaching to it, or starting it again, would lose it
+        // under this run. Removed here instead (by ID, as the watcher
+        // would: `stopWhenProcessExits` asked for its removal), then this
+        // run waits (as for `removing`, bounded by the deadline below) for
+        // the name to be free. Without a name the `pid` is in the hash:
+        // never another process's container.
+        var ownerPid = state.stopWhenProcessExits;
+        var ownerGone = hasExplicitName &&
+            ownerPid != null &&
+            ownerPid != stopWhenProcessExits &&
+            ownerPid != pid &&
+            !await isProcessRunning(ownerPid);
+        if (ownerGone) {
+          _log.info('Removing shared container `$name` (${state.id}): the '
+              'process it is removed with ($ownerPid) no longer exists');
+          await DockerCMD.removeContainer(this, state.id, force: true);
+        }
+
+        // `removing` (no case below): wait.
+        switch (ownerGone ? 'removing' : state.status) {
           case 'running':
             // With a Docker healthcheck, waits until it passes: the run that
             // started it may still be initializing it.
@@ -653,7 +684,6 @@ class DockerHostLocal extends DockerHost {
                 // one may still watch it from its first start: both remove
                 // it by ID, harmless). It's still shared (`isShared`):
                 // `stop()` and a failed initialization only release it.
-                var stopWhenProcessExits = runOptions.stopWhenProcessExits;
                 if (stopWhenProcessExits != null) {
                   await spawnContainerReaper(
                       dockerBinaryPath!, stopWhenProcessExits, state.id);
@@ -821,7 +851,8 @@ class DockerHostLocal extends DockerHost {
           // without a healthcheck; `index` gives an empty value instead.
           '{{with index .State "Health"}}{{.Status}}{{end}}|'
           '{{index .Config.Labels "${DockerRunOptions.labelConfigHash}"}}|'
-          '{{.HostConfig.AutoRemove}}|{{.Created}}',
+          '{{.HostConfig.AutoRemove}}|{{.Created}}|'
+          '{{index .Config.Labels "${DockerRunOptions.labelStopWhenProcessExits}"}}',
       name,
     ]);
     if (result.exitCode != 0) {
@@ -847,6 +878,8 @@ class DockerHostLocal extends DockerHost {
       // RFC 3339 with nanoseconds (`2026-01-02T03:04:05.123456789Z`):
       // `DateTime.tryParse` keeps the microseconds. `null` if unparseable.
       createdAt: DateTime.tryParse(part(6)),
+      // `<no value>` (no label): `null`.
+      stopWhenProcessExits: int.tryParse(part(7)),
     );
   }
 
@@ -1017,6 +1050,34 @@ class DockerHostLocal extends DockerHost {
       return id.isNotEmpty ? id : null;
     } catch (_) {
       return null;
+    }
+  }
+
+  /// Whether the process [pid] (on this machine) exists, checked as the
+  /// [spawnContainerReaper] watcher does (`kill -0`, or `Get-Process` on
+  /// Windows), so both agree on when the container is to be removed (with
+  /// `kill -0`, a process of another user counts as gone for both). If the
+  /// check itself can't run, `true`: nothing is removed on a guess.
+  ///
+  /// Used by [_runShared] before attaching to a container with an explicit
+  /// name started for another process.
+  static Future<bool> isProcessRunning(int pid) async {
+    try {
+      var result = Platform.isWindows
+          ? await Process.run('powershell', [
+              '-NoProfile',
+              '-NonInteractive',
+              '-Command',
+              'if (Get-Process -Id $pid -ErrorAction SilentlyContinue) '
+                  '{ exit 0 } else { exit 1 }',
+            ])
+          // `$1`: the `pid`, a positional parameter (no quoting needed).
+          : await Process.run('/bin/sh',
+              ['-c', r'kill -0 "$1" 2>/dev/null', 'docker_commander', '$pid']);
+      return result.exitCode == 0;
+    } catch (e) {
+      _log.warning("Can't check whether process $pid exists", e);
+      return true;
     }
   }
 
@@ -1544,6 +1605,18 @@ class DockerHostLocal extends DockerHost {
     return _LogsSnapshot.notReady((stdout, stderr), lastTimestamp);
   }
 
+  /// The most bytes (of log output without timestamps, both streams)
+  /// [_readLogsHead] reads once the head of one stream is full, waiting for
+  /// the other's head: past it, reading stops (truncated). 1 MiB by
+  /// default: well beyond any startup output, so the ready lines of a quiet
+  /// stream are still found, while a multi-GB log isn't read to its end.
+  static int logsHeadReadAfterHeadFullLimit = 1024 * 1024;
+
+  /// The longest [_readLogsHead] keeps reading once the head of one stream
+  /// is full (see [logsHeadReadAfterHeadFullLimit]): a slow `docker logs`
+  /// doesn't delay the attach either.
+  static Duration logsHeadReadAfterHeadFullTimeout = Duration(seconds: 2);
+
   /// Reads the head of the log of the container [containerId] (the lines
   /// after [after], see [_currentRunLogsAfter]): a one-shot `docker logs
   /// --timestamps`, without `--follow`, into [OutputStream]s built like a
@@ -1560,13 +1633,17 @@ class DockerHostLocal extends DockerHost {
   /// STDERR with `log_statement=all`) filling its head must not stop the
   /// reading of the other, whose ready line may come later in the log. A
   /// stream whose head is full is still read (its lines dropped, only their
-  /// timestamps kept) until the other's head is full too, or the log ends.
-  /// Reading stops (killing `docker logs`) once both heads are full, so a
-  /// long-running container with a large log on both streams isn't read to
-  /// its end; with a quiet stream it is (streamed, never kept in memory).
+  /// timestamps kept) until the other's head is full too, or the log ends,
+  /// or a bound is reached: [logsHeadReadAfterHeadFullLimit] bytes read (on
+  /// both streams) or [logsHeadReadAfterHeadFullTimeout] elapsed since the
+  /// first head filled, whichever comes first. Reading stops (killing
+  /// `docker logs`) there, so a long-running container with a large log
+  /// isn't read to its end, even with a quiet stream (e.g. PostgreSQL: all
+  /// its output on STDERR, almost nothing on STDOUT, which never fills).
   ///
   /// The result's `truncated` tells if the log wasn't read to its end (both
-  /// heads full): the lines after the heads aren't replayed, and the runner
+  /// heads full, or a bound reached): the lines after the heads (or after
+  /// the bound) aren't replayed, and the runner
   /// follows from now on. If not, `lastTimestamp` is that of the last line
   /// read on either stream, dropped ones included (or [after]): the runner
   /// follows the lines after it, so no line is lost or passed twice (a
@@ -1613,8 +1690,19 @@ class DockerHostLocal extends DockerHost {
 
     // The streams (of 2) whose head is full. Each stream counts once.
     var headsFull = 0;
-    // Completed when both heads are full: reading stops there.
-    var bothHeadsFull = Completer<void>();
+    // Completed when both heads are full, or when a bound past the first
+    // full head is reached (see [logsHeadReadAfterHeadFullLimit]): reading
+    // stops there.
+    var stopReading = Completer<void>();
+    void stop() {
+      if (!stopReading.isCompleted) stopReading.complete();
+    }
+
+    // Bytes read (both streams, without timestamps) since the first head
+    // filled, and the timer bounding that reading's duration.
+    var readAfterHeadFull = 0;
+    Timer? afterHeadFullTimer;
+
     var anyReadyCompleter = Completer<bool>();
     var subscriptions = <StreamSubscription>[];
     var outputsDone = <Future<void>>[];
@@ -1644,6 +1732,20 @@ class DockerHostLocal extends DockerHost {
       var full = false;
 
       subscriptions.add(output.listen((chunk) {
+        // Chunks still delivered before the subscriptions are cancelled:
+        // the replay is decided (truncated), they're not part of it.
+        if (stopReading.isCompleted) return;
+
+        // Waiting for the other stream's head: bounded (see
+        // [logsHeadReadAfterHeadFullLimit]).
+        if (headsFull > 0) {
+          readAfterHeadFull += chunk.length;
+          if (readAfterHeadFull > logsHeadReadAfterHeadFullLimit) {
+            stop();
+            return;
+          }
+        }
+
         if (full) return;
 
         // Cut the chunk at the end of the head: a chunk (whole lines, see
@@ -1672,8 +1774,12 @@ class DockerHostLocal extends DockerHost {
 
         if (taken >= headLimit) {
           full = true;
-          if (++headsFull == 2 && !bothHeadsFull.isCompleted) {
-            bothHeadsFull.complete();
+          if (++headsFull == 2) {
+            stop();
+          } else {
+            // The first full head: the other stream is read for at most
+            // this long (see [logsHeadReadAfterHeadFullTimeout]).
+            afterHeadFullTimer = Timer(logsHeadReadAfterHeadFullTimeout, stop);
           }
         }
       }, onDone: () {
@@ -1689,12 +1795,17 @@ class DockerHostLocal extends DockerHost {
     var stderr =
         feed(OutputStreamType.stderr, process.stderr, stderrReadyFunction);
 
-    // Both heads full, or the end of the log (both streams done):
-    await Future.any([bothHeadsFull.future, Future.wait(outputsDone)]);
+    // Both heads full, a bound reached, or the end of the log (both streams
+    // done):
+    await Future.any([stopReading.future, Future.wait(outputsDone)]);
+    afterHeadFullTimer?.cancel();
 
     // Before the kill below, which ends the streams too: read to its end
-    // only if both streams had ended by themselves.
-    var truncated = !(streamsEnded[0] && streamsEnded[1]);
+    // only if both streams had ended by themselves (and no bound stopped
+    // the reading first: then some chunks were left out of the heads).
+    var truncated =
+        stopReading.isCompleted || !(streamsEnded[0] && streamsEnded[1]);
+    stop();
 
     process.kill();
     for (var s in subscriptions) {
@@ -1712,11 +1823,17 @@ class DockerHostLocal extends DockerHost {
   }
 
   /// A hash of what defines a reusable container: [image], [version],
-  /// [containerName], [imageArgs] and [options] (including
-  /// [DockerRunOptions.stopWhenProcessExits], which isn't a Docker
-  /// argument), except the [DockerRunOptions.labelSession] label, so any
-  /// session (including remote clients) finds the same container.
-  /// See [DockerRunOptions.reuse].
+  /// [containerName], [imageArgs] and [options], except the
+  /// [DockerRunOptions.labelSession] label, so any session (including
+  /// remote clients) finds the same container. See [DockerRunOptions.reuse].
+  ///
+  /// [DockerRunOptions.stopWhenProcessExits] (not a Docker argument) is
+  /// part of it only without a [containerName]: each process then gets its
+  /// own container. With an explicit name (one container per name), a new
+  /// process reusing the name while the previous process's container still
+  /// exists (its watcher not done yet, or its removal failed) would
+  /// otherwise be refused as "another configuration": [_runShared] handles
+  /// it instead (see [DockerRunOptions.stopWhenProcessExits]).
   static String computeConfigHash(
       String image,
       String? version,
@@ -1725,15 +1842,17 @@ class DockerHostLocal extends DockerHost {
       DockerRunOptions options) {
     options = _withoutSessionLabel(options);
 
+    var hasExplicitName = isNotEmptyString(containerName, trim: true);
+
     var key = [
       DockerHost.resolveImage(image, version),
       containerName ?? '',
       ...?imageArgs,
       '--',
       ...options.toArgs(),
-      // Not a Docker argument, but a container removed when another
-      // process exits is another container:
-      if (options.stopWhenProcessExits != null)
+      // Not a Docker argument, but without a name a container removed when
+      // another process exits is another container (see above):
+      if (options.stopWhenProcessExits != null && !hasExplicitName)
         'stopWhenProcessExits=${options.stopWhenProcessExits}',
     ].join('\u0000');
 
@@ -2735,6 +2854,10 @@ class _SharedContainerState {
   /// started (see [DockerHostLocal.sharedContainerCreatedGracePeriod]).
   final DateTime? createdAt;
 
+  /// The [DockerRunOptions.labelStopWhenProcessExits] label: the `pid` of
+  /// the process the container is removed with, or `null` if none.
+  final int? stopWhenProcessExits;
+
   _SharedContainerState(
       {required this.id,
       required this.status,
@@ -2742,7 +2865,8 @@ class _SharedContainerState {
       required this.health,
       required this.configHash,
       required this.autoRemove,
-      required this.createdAt});
+      required this.createdAt,
+      required this.stopWhenProcessExits});
 }
 
 /// The processes that follow a shared container for a runner: the one

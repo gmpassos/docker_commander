@@ -470,6 +470,13 @@ void main() {
       expect(hash(100), equals(hash(100)));
       expect(hash(100), isNot(equals(hash(101))));
       expect(hash(100), isNot(equals(hash(null))));
+
+      // With an explicit name (one container per name), it isn't part of it:
+      namedHash(int? pid) => DockerHostLocal.computeConfigHash('postgres', null,
+          'pg1', null, DockerRunOptions(stopWhenProcessExits: pid));
+
+      expect(namedHash(100), equals(namedHash(101)));
+      expect(namedHash(100), equals(namedHash(null)));
     });
 
     test('sharedContainerName', () {
