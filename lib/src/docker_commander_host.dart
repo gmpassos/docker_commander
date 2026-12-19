@@ -261,6 +261,18 @@ abstract class DockerHost extends DockerCMDExecutor {
       r'''("(?:[^"\\]|\\.)*(?:password|passwd|pwd|secret|token)(?:[^"\\]|\\.)*"\s*:\s*)"(?:[^"\\]|\\.)*"''',
       caseSensitive: false);
 
+  /// Matches a JSON array item that is a whole secret assignment, like the
+  /// `Env` of `docker inspect`: `["POSTGRES_PASSWORD=pa ss,word", ...]`.
+  /// Group 1 is the opening quote, the name and `=`, kept; the value runs
+  /// to the closing unescaped quote (whatever it holds: spaces, `,`),
+  /// where [_secretAssignmentPattern] would stop at the first space or `,`.
+  /// Only after `[` or `,` (an array item), so a quoted shell script that
+  /// starts with an assignment (`sh -c "PGPASSWORD=x psql"`) keeps its
+  /// command. See [redactSecrets].
+  static final RegExp _secretJSONItemPattern = RegExp(
+      r'''(?<=[\[,]\s*)("[A-Za-z0-9_.-]*(?:password|passwd|pwd|secret|token)[A-Za-z0-9_.-]*=)(?:[^"\\]|\\.)*"''',
+      caseSensitive: false);
+
   /// Matches a whole command-line argument that assigns a secret (a name
   /// as in [_secretAssignmentPattern], then `=`): group 1 is the name and
   /// `=`. See [redactSecretArgs].
@@ -276,6 +288,9 @@ abstract class DockerHost extends DockerCMDExecutor {
   /// In free text the end of a value is a guess (a space, `,`, `&`, `;`):
   /// for command arguments, prefer [redactSecretArgs].
   static String redactSecrets(String text) => text
+      // First: the whole value of a JSON item, before the assignment
+      // pattern cuts it at a space or `,` (it then only sees `***`).
+      .replaceAllMapped(_secretJSONItemPattern, (m) => '${m[1]}***"')
       .replaceAllMapped(_secretAssignmentPattern, (m) => '${m[1]}***')
       .replaceAllMapped(_secretJSONPropertyPattern, (m) => '${m[1]}"***"');
 

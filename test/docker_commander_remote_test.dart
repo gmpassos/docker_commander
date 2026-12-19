@@ -174,6 +174,72 @@ Future<void> main() async {
       }
     });
 
+    test('an attached remote runner sees the ready line of a long log',
+        () async {
+      var listenPort = await preSetup();
+      var dc1 = DockerCommander(remoteHost(listenPort));
+      await dc1.initialize();
+      var dc2 = DockerCommander(remoteHost(listenPort));
+      await dc2.initialize();
+
+      var label = 'remote-long-log-${dc1.session}';
+      const outputLimit = 20;
+
+      // The ready line, then 3 times `outputLimit` lines: replaying the
+      // whole log would push the ready line out of the server runner's
+      // buffer (`outputLimit` entries) before the client's first sync.
+      Future<DockerContainer?> runShared(DockerCommander dc,
+              {OutputReadyFunction? stdoutReadyFunction}) =>
+          dc.run(
+            'alpine',
+            imageArgs: [
+              'sh',
+              '-c',
+              'echo ready-marker; '
+                  'for i in \$(seq 1 ${outputLimit * 3}); do echo line-\$i; done; '
+                  'sleep 600'
+            ],
+            options: DockerRunOptions(
+                reuse: true, labels: {'docker_commander.test': label}),
+            outputLimit: outputLimit,
+            stdoutReadyFunction: stdoutReadyFunction,
+          );
+
+      DockerContainer? first;
+      DockerContainer? second;
+      try {
+        // Without a ready function: the run that starts the container
+        // follows its `docker run`, whose whole output also overflows the
+        // server's buffer (not what this test is about).
+        first = await runShared(dc1);
+        expect(first!.isReused, isFalse);
+
+        // The whole log written before the second client attaches:
+        var deadline = DateTime.now().add(Duration(seconds: 10));
+        while (DateTime.now().isBefore(deadline)) {
+          var logs = await Process.run('docker', ['logs', first.id!]);
+          if ('${logs.stdout}'.contains('line-${outputLimit * 3}\n')) break;
+          await Future.delayed(Duration(milliseconds: 100));
+        }
+
+        // Without its ready line it would wait forever:
+        second = await runShared(dc2,
+                stdoutReadyFunction: (output, data) =>
+                    '$data'.contains('ready-marker'))
+            .timeout(Duration(seconds: 30));
+        expect(second!.isReused, isTrue);
+        var output = second.stdout!.asString;
+        expect(output, contains('ready-marker'));
+        // Only the head of the log is replayed (half the limit):
+        expect(output, isNot(contains('line-${outputLimit * 3}\n')));
+      } finally {
+        await (first ?? second)
+            ?.stop(force: true, timeout: Duration(seconds: 1));
+        await dc2.close();
+        await dc1.close();
+      }
+    });
+
     test('a failed request logs no secrets', () async {
       const secret = 'remote-S3cret-41ab';
 

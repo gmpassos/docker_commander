@@ -80,7 +80,10 @@ per test file, removed when the run ends.
     `stopWhenProcessExits` watcher, or by `stop(force: true)`.
   - Through a remote host, a run with ready functions sends
     `hasReadyFunction`: a server attaching to a running shared container
-    then follows its logs since it started, and answers
+    then replays the head of its current run's log (at most half of
+    `outputLimit` per stream, where the startup output is, so a long log
+    can't push the ready lines out of the server runner's buffer before the
+    client's first sync) and follows it from there, and answers
     `replaysStartupOutput`, so the client's ready functions check (and wait
     for) the startup output, as a local attached run does. An older server
     ignores it (and doesn't answer it): the client's attached runner is
@@ -178,9 +181,12 @@ per test file, removed when the run ends.
   one (`DockerHost.redactSecretArgs`): everything after the `=` of a secret
   argument, whatever it contains (`POSTGRES_PASSWORD=a,b c` →
   `POSTGRES_PASSWORD=***`). JSON values with escaped quotes are redacted
-  whole. The server's log of a failed request is redacted too. The
-  `docker inspect` JSON (with the container's environment) is logged at
-  `FINE`, redacted.
+  whole, as are JSON array items that assign a secret (`docker inspect`'s
+  `Env`: `"POSTGRES_PASSWORD=a b,c"`), up to their closing quote. The
+  server's log of a failed request, and of an `exec` request, is redacted
+  too. The `docker inspect` JSON (with the container's environment) is
+  logged at `FINE`, redacted (also in the `SEVERE` log of a container IP it
+  can't resolve).
 - `PostgreSQLContainer.runSQLScript`: the temporary script name has a random
   part (runs from other processes can share the container).
 

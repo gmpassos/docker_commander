@@ -325,10 +325,11 @@ class DockerHostLocal extends DockerHost {
   ///   itself from this runner's output, with ready functions this host
   ///   can't call (a remote client, through [DockerHostServer]). A run with
   ///   [DockerRunOptions.reuse] that attaches to an already running
-  ///   container then follows its logs since the container started
-  ///   (`--since <State.StartedAt>`), so the caller's ready functions see
-  ///   the startup output, and this runner is ready at once (it has no
-  ///   ready functions of its own to wait on). Ignored otherwise.
+  ///   container then replays the head of its current run's log (the
+  ///   startup output, see [_readLogsHead]) and follows it from there, so
+  ///   the caller's ready functions see the startup output, and this
+  ///   runner is ready at once (it has no ready functions of its own to
+  ///   wait on). Ignored otherwise.
   @override
   Future<DockerRunner> run(
     String image, {
@@ -1107,6 +1108,11 @@ class DockerHostLocal extends DockerHost {
   ///   output and follows the lines after its last one (no gap, and no
   ///   line passed twice to the ready functions), and is ready when its
   ///   ready functions say so, as a plain [run].
+  /// - For a remote caller with ready functions
+  ///   ([replayStartupOutputOnAttach]): it replays the head of the log of
+  ///   the container's current run (see [_readLogsHead]), then follows the
+  ///   lines after it (or from now on, if the log went on after the head),
+  ///   and is ready at once: the caller checks the replayed output.
   ///
   /// A Docker healthcheck, if any, is also waited on (see [_runShared]),
   /// and the database configs check connections in their
@@ -1134,6 +1140,9 @@ class DockerHostLocal extends DockerHost {
     // A snapshot of the logs read to its end without being ready: the
     // runner takes it over and follows the lines after it.
     _LogsSnapshot? notReadySnapshot;
+    // The head of the log replayed for a remote caller (see
+    // [replayStartupOutputOnAttach]): the runner's initial output.
+    (OutputStream, OutputStream)? replayedHead;
 
     if (follow != null) {
       // The `docker run` that started the container, attached to its whole
@@ -1148,7 +1157,27 @@ class DockerHostLocal extends DockerHost {
       // The caller checks readiness itself (a remote client, see [run]):
       // the startup output is replayed for its ready functions, and this
       // runner, with none of its own, is ready at once.
-      followAfter = await _currentRunLogsAfter(containerId);
+      //
+      // Only the head of the current run's log is replayed (see
+      // [_readLogsHead]), not the whole of it: the runner's buffer keeps
+      // the last `outputLimit` entries, so a long log would push the
+      // startup (ready) lines out before the caller's first sync, and it
+      // would wait for them forever.
+      var head = await _readLogsHead(
+          containerId,
+          await _currentRunLogsAfter(containerId),
+          outputAsLines,
+          outputLimit,
+          stdoutReadyFunction,
+          stderrReadyFunction);
+      replayedHead = head.outputStreams;
+      if (head.truncated) {
+        // The lines after the head are skipped: from now on only.
+        followFromNow = true;
+      } else {
+        // The whole log was read: the lines after it (no gap).
+        followAfter = head.lastTimestamp;
+      }
       outputReadyType = OutputReadyType.startsReady;
     } else if (isReused) {
       if (!hasReadyFunction) {
@@ -1206,7 +1235,7 @@ class DockerHostLocal extends DockerHost {
         isReused: isReused,
         isShared: true,
         containerId: containerId,
-        initialOutputStreams: notReadySnapshot?.outputStreams);
+        initialOutputStreams: notReadySnapshot?.outputStreams ?? replayedHead);
 
     runner._setContainerWait(containerWait);
 
@@ -1470,6 +1499,147 @@ class DockerHostLocal extends DockerHost {
 
     // Read to its end, not ready: the runner takes the streams over.
     return _LogsSnapshot.notReady((stdout, stderr), lastTimestamp);
+  }
+
+  /// Reads the head of the log of the container [containerId] (the lines
+  /// after [after], see [_currentRunLogsAfter]): a one-shot `docker logs
+  /// --timestamps`, without `--follow`, into [OutputStream]s built like a
+  /// runner's (same functions, line mode and limit), which the runner then
+  /// takes over (see [DockerProcessLocal]).
+  ///
+  /// The head is at most half the runner's limit (`outputLimit`: 1000
+  /// lines, or 128 KiB in byte mode, by default) per stream: the startup
+  /// output, where the ready lines are, fits in it, and the other half
+  /// leaves room for the output that follows until the remote caller's
+  /// first sync, so it doesn't push the head out of the buffer. Reading
+  /// stops (killing `docker logs`) once a stream's head is full, so a
+  /// long-running container with a large log (e.g. `log_statement=all`)
+  /// isn't read to its end.
+  ///
+  /// The result's `truncated` tells if the log went on after the head (its
+  /// lines then aren't replayed: the runner follows from now on); if not,
+  /// `lastTimestamp` is that of the last line read (or [after]), for the
+  /// runner to follow the lines after it.
+  ///
+  /// Used by [_attachRunner] for a remote caller's run attaching to a
+  /// shared container (see [run]'s `replayStartupOutputOnAttach`).
+  Future<
+          ({
+            (OutputStream, OutputStream) outputStreams,
+            bool truncated,
+            String? lastTimestamp
+          })>
+      _readLogsHead(
+          String containerId,
+          String? after,
+          bool outputAsLines,
+          int? outputLimit,
+          OutputReadyFunction stdoutReadyFunction,
+          OutputReadyFunction stderrReadyFunction) async {
+    var limit = outputLimit ?? (outputAsLines ? 1000 : 1024 * 128);
+    // Entries per stream: lines, or bytes in byte mode.
+    var headLimit = limit ~/ 2;
+    if (headLimit < 1) headLimit = 1;
+
+    var process = await Process.start(dockerBinaryPath!, [
+      'logs',
+      '--timestamps',
+      // Docker's `--since` keeps the lines at [after] too: dropped by
+      // [_stripDockerLogTimestamps].
+      if (after != null) ...['--since', after],
+      containerId,
+    ]);
+
+    // The latest timestamp read, on either stream (both come from the same
+    // log). Only used if the log is read to its end (not truncated).
+    var lastTimestamp = after;
+    void onTimestamp(String key) {
+      if (lastTimestamp == null || key.compareTo(lastTimestamp!) > 0) {
+        lastTimestamp = key;
+      }
+    }
+
+    // Completed when a stream's head is full: reading stops there.
+    var headFull = Completer<void>();
+    var anyReadyCompleter = Completer<bool>();
+    var subscriptions = <StreamSubscription>[];
+    var outputsDone = <Future<void>>[];
+
+    OutputStream feed(OutputStreamType type, Stream<List<int>> timestamped,
+        OutputReadyFunction readyFunction) {
+      var output = _stripDockerLogTimestamps(timestamped,
+          after: after, onTimestamp: onTimestamp);
+
+      var outputStream = outputAsLines
+          ? OutputStream<String>(type, systemEncoding, true, limit,
+              readyFunction, anyReadyCompleter)
+          : OutputStream<int>(type, systemEncoding, false, limit, readyFunction,
+              anyReadyCompleter);
+
+      var done = Completer<void>();
+      outputsDone.add(done.future);
+
+      // Lines (or bytes) taken so far.
+      var taken = 0;
+
+      subscriptions.add(output.listen((chunk) {
+        if (headFull.isCompleted) return;
+
+        // Cut the chunk at the end of the head: a chunk (whole lines, see
+        // [_stripDockerLogTimestamps]) can hold more lines than the limit,
+        // which would push the first ones out of the stream.
+        var end = chunk.length;
+        if (outputAsLines) {
+          for (var i = 0; i < chunk.length; ++i) {
+            if (chunk[i] == 10 && ++taken >= headLimit) {
+              end = i + 1;
+              break;
+            }
+          }
+        } else {
+          if (end > headLimit - taken) end = headLimit - taken;
+          taken += end;
+        }
+
+        var head = end == chunk.length ? chunk : chunk.sublist(0, end);
+        if (outputStream is OutputStream<String>) {
+          // Whole lines: no character split between chunks.
+          outputStream.addLines(systemEncoding.decode(head));
+        } else {
+          (outputStream as OutputStream<int>).addAll(head);
+        }
+
+        if (taken >= headLimit) headFull.complete();
+      }, onDone: () {
+        if (!done.isCompleted) done.complete();
+      }));
+
+      return outputStream;
+    }
+
+    var stdout =
+        feed(OutputStreamType.stdout, process.stdout, stdoutReadyFunction);
+    var stderr =
+        feed(OutputStreamType.stderr, process.stderr, stderrReadyFunction);
+
+    // A full head, or the end of the log (both streams done):
+    await Future.any([headFull.future, Future.wait(outputsDone)]);
+
+    var truncated = headFull.isCompleted;
+
+    process.kill();
+    for (var s in subscriptions) {
+      await s.cancel();
+    }
+    // Reaps the process. Its exit code doesn't matter: a failed `docker
+    // logs` (e.g. the container gone) replays nothing.
+    await process.exitCode;
+
+    return (
+      outputStreams: (stdout, stderr),
+      truncated: truncated,
+      lastTimestamp: lastTimestamp,
+    );
   }
 
   /// A hash of what defines a reusable container: [image], [version],

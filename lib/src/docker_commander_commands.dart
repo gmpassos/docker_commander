@@ -246,8 +246,12 @@ abstract class DockerCMD {
 
       return ip;
     } catch (e, s) {
+      // The inspect JSON holds the container's `Env` (database passwords):
       _log.severe(
-          "Can't resolve container `$name` IP! Inspect JSON:\n$json", e, s);
+          "Can't resolve container `$name` IP! Inspect JSON:\n"
+          '${DockerHost.redactSecrets(json)}',
+          e,
+          s);
       rethrow;
     }
   }

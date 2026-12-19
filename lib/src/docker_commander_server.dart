@@ -811,7 +811,9 @@ class DockerHostServer {
       HttpRequest request, Map<String, String> parameters, json) async {
     if (_dockerHostLocal == null) return null;
 
-    _log.info('_processExec> parameters: $parameters');
+    // The command's arguments may hold secrets (`MYSQL_PWD=...`):
+    _log.info(
+        '_processExec> parameters: ${DockerHost.redactSecrets('$parameters')}');
 
     String cmd = _getParameter(parameters, json, 'cmd');
     String? argsEncoded = _getParameter(parameters, json, 'args');

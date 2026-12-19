@@ -541,6 +541,17 @@ void main() {
           equals(r'{"password": "***", "x\"token": "***", "n": 1}'));
       expect(DockerHost.redactSecrets(r'PGPASSWORD="a\" b"; psql'),
           equals('PGPASSWORD=***; psql'));
+      // A JSON array item (`docker inspect`'s `Env`): the whole value, up
+      // to its closing unescaped quote, even with spaces, `,` or `\"`:
+      expect(
+          DockerHost.redactSecrets(
+              r'{"Env": ["POSTGRES_PASSWORD=pa ss,word", "A=1",'
+              '\n  "DB_TOKEN=x\\" y,z", "PATH=/bin"]}'),
+          equals('{"Env": ["POSTGRES_PASSWORD=***", "A=1",'
+              '\n  "DB_TOKEN=***", "PATH=/bin"]}'));
+      // A quoted script that isn't an array item keeps its command:
+      expect(DockerHost.redactSecrets('sh -c "PGPASSWORD=x psql -c 1"'),
+          equals('sh -c "PGPASSWORD=*** psql -c 1"'));
     });
 
     test('per argument', () {
