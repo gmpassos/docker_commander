@@ -220,7 +220,14 @@ class DockerHostRemote extends DockerHost {
         ? encodeJSON(imageArgs)
         : null;
 
+    var hasReadyFunction =
+        stdoutReadyFunction != null || stderrReadyFunction != null;
+
     var response = await _httpClient.getJSON('run', parameters: {
+      // The ready functions run here (they can't be sent): with them, a
+      // server attaching to a running shared container replays its startup
+      // output, for them to check (see `DockerHostLocal.run`).
+      if (hasReadyFunction) 'hasReadyFunction': 'true',
       'image': image,
       if (version != null) 'version': version,
       if (imageArgsEncoded != null) 'imageArgs': imageArgsEncoded,
@@ -261,12 +268,17 @@ class DockerHostRemote extends DockerHost {
     outputReadyType ??= DockerHost.resolveOutputReadyType(
         stdoutReadyFunction, stderrReadyFunction);
 
-    // The server attached to an already running shared container. The
-    // ready functions run here, but the server's run has none (they can't
-    // be sent), so it follows the logs from that moment only (no replay of
-    // the startup output): ready at once, as a local run without ready
-    // functions. The database configs still wait for connections.
-    if (isReused) {
+    // The server attached to an already running shared container:
+    // - With `replaysStartupOutput` (asked with `hasReadyFunction`), it
+    //   follows the logs since the container started: the ready functions
+    //   here check that output, and wait for it if the container is still
+    //   starting, as a local attached run does.
+    // - Otherwise (no ready functions, or an older server, which ignores
+    //   `hasReadyFunction`), it follows the logs from that moment only:
+    //   ready at once, as a local run without ready functions. The
+    //   database configs still wait for connections.
+    var replaysStartupOutput = response['replaysStartupOutput'] == true;
+    if (isReused && !replaysStartupOutput) {
       outputReadyType = OutputReadyType.startsReady;
     }
 

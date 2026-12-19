@@ -541,7 +541,9 @@ Also: `shmSize`, `cpus`, `ulimits`, `user`, `workdir`, `entrypoint`, `init`,
   against its logs so far, without keeping them). A released runner's
   `waitExit()` returns `null`; otherwise it's the container's exit code. A
   stopped container with an explicit name and `cleanContainer: false` is
-  started again (its data kept), not removed.
+  started again (its data kept), not removed. A shared container has no
+  session label: `cleanupSession()` never removes it (other sessions may use
+  it); remove it with `stopWhenProcessExits` or `stop(force: true)`.
 - **Removed when a process exits:** `stopWhenProcessExits: pid` removes the
   container when that process exits, even if it's killed (a detached watcher,
   on the local host only). With `reuse`, a `dart test` run (one process for

@@ -106,6 +106,72 @@ Future<void> main() async {
       }
     }, testOn: '!windows');
 
+    test('an attached remote runner waits for its ready output', () async {
+      var listenPort = await preSetup();
+      var dc1 = DockerCommander(remoteHost(listenPort));
+      await dc1.initialize();
+      var dc2 = DockerCommander(remoteHost(listenPort));
+      await dc2.initialize();
+
+      var label = 'remote-ready-${dc1.session}';
+
+      // Ready only after 4 seconds:
+      Future<DockerContainer?> runShared(DockerCommander dc) => dc.run(
+            'alpine',
+            imageArgs: [
+              'sh',
+              '-c',
+              'echo starting; sleep 4; echo ready-marker; sleep 600'
+            ],
+            options: DockerRunOptions(
+                reuse: true, labels: {'docker_commander.test': label}),
+            stdoutReadyFunction: (output, data) =>
+                '$data'.contains('ready-marker'),
+          );
+
+      Future<String> docker(List<String> args) async =>
+          '${(await Process.run('docker', args)).stdout}'.trim();
+
+      DockerContainer? first;
+      DockerContainer? second;
+      try {
+        var sw = Stopwatch()..start();
+        var firstFuture = runShared(dc1);
+
+        // Attaches while the container runs, but before its ready output:
+        var name = '';
+        while (sw.elapsed < Duration(seconds: 20)) {
+          name = await docker([
+            'ps',
+            '--filter',
+            'label=docker_commander.test=$label',
+            '--filter',
+            'status=running',
+            '--format',
+            '{{.Names}}'
+          ]);
+          if (name.isNotEmpty) break;
+          await Future.delayed(Duration(milliseconds: 100));
+        }
+        expect(name, isNotEmpty);
+        expect(sw.elapsed, lessThan(Duration(seconds: 3)));
+
+        second = await runShared(dc2);
+        expect(second!.isReused, isTrue);
+        // Not ready at once: its ready function waited for the output.
+        expect(sw.elapsed, greaterThanOrEqualTo(Duration(seconds: 4)));
+        expect(second.stdout!.asString, contains('ready-marker'));
+
+        first = await firstFuture;
+        expect(first!.isReused, isFalse);
+      } finally {
+        await (first ?? second)
+            ?.stop(force: true, timeout: Duration(seconds: 1));
+        await dc2.close();
+        await dc1.close();
+      }
+    });
+
     test('a failed request logs no secrets', () async {
       const secret = 'remote-S3cret-41ab';
 

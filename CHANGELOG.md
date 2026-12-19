@@ -41,19 +41,43 @@ per test file, removed when the run ends.
   - A stopped container with that name and hash, given an explicit name and
     run without `--rm` (`cleanContainer: false`), is kept on purpose (its
     data, e.g. in an anonymous volume, outlives a stop): it's started again
-    (`docker start`, by ID) and attached to, never removed. If it stops
-    again after this run started it, the run throws a `StateError` with its
-    exit code and last log lines.
+    (`docker start`, by ID) and attached to, never removed. The run that
+    started it again is its starter (`isReused` is `false`: it configures
+    the network host mapping and spawns the `stopWhenProcessExits` watcher),
+    follows its logs since that start only (`--since <State.StartedAt>`, so
+    the previous run's ready lines don't count), and its runner is still
+    shared. If it stops again after this run started it, the run throws a
+    `StateError` with its exit code and last log lines.
+  - A stopped container with that name and hash run with `--rm` is being
+    removed by Docker (e.g. after another process's `stop(force: true)`):
+    the run waits for the name to be free (also removing it by ID) and
+    starts a new one. Never reported as failing on start: the run that
+    starts a container reports its exit itself.
   - Any other stopped container with that name and hash (the generated
-    name, or run with `--rm`) is removed (by ID) to free the name, once per
-    run: if another container (another ID)
-    with that name is then found stopped too, the run throws a `StateError`
-    with its exit code and last log lines (a container failing on start
-    isn't restarted in a loop). The same container seen again (its removal
-    failed, or Docker is removing it, `--rm`) is only removed again.
-  - A container left `created` (its run killed between create and start)
-    for longer than `DockerHostLocal.sharedContainerCreatedGracePeriod`
-    (10s) is removed and the run starts it; stuck again, it throws.
+    name, no `--rm`) is removed (by ID) to free the name, once per run: if
+    another container (another ID) with that name is then found stopped
+    too, the run throws a `StateError` with its exit code and last log
+    lines (a container failing on start isn't restarted in a loop). The
+    same container seen again (its removal failed) is only removed again.
+  - A container left `created` (its run killed between create and start) is
+    removed, and the run starts it, only once it's older (by its Docker
+    `Created` time, or by how long this run has seen it `created`) than
+    `DockerHostLocal.sharedContainerCreatedGracePeriod` (2 minutes): a
+    younger one may still be being started by its run (a slow Docker
+    Desktop), so it's waited on (up to `sharedContainerWaitTimeout`). Stuck
+    again, it throws.
+  - Shared containers carry no session label: `cleanupSession()` never
+    removes them, not even for the session that started them, as other
+    sessions may be using them. They're removed by their
+    `stopWhenProcessExits` watcher, or by `stop(force: true)`.
+  - Through a remote host, a run with ready functions sends
+    `hasReadyFunction`: a server attaching to a running shared container
+    then follows its logs since it started, and answers
+    `replaysStartupOutput`, so the client's ready functions check (and wait
+    for) the startup output, as a local attached run does. An older server
+    ignores it (and doesn't answer it): the client's attached runner is
+    then ready at once, as before. `DockerHostLocal.run` takes
+    `replayStartupOutputOnAttach` for this.
 - **Release on stop**: `DockerRunner.isShared` / `DockerContainer.isShared`: a
   runner of a `reuse` run. `stop()` on a shared runner only releases it
   (`release()`): it stops following the logs and is forgotten, and the
@@ -101,8 +125,10 @@ per test file, removed when the run ends.
 - `DockerContainerConfig.run`: if `initializeContainer` throws (e.g. a
   database never ready), the container is stopped before the error is
   rethrown, so it doesn't keep running (and holding its ports) with no
-  caller to stop it. A shared container is stopped only if this run started
-  it; a run that attached to it only releases its runner.
+  caller to stop it. A shared container is never stopped there, even by the
+  run that started it (other runs may already be attached: a container
+  without a healthcheck is attachable right after `docker run -d`): its
+  runner is only released.
 - `OutputStream`: the entries over its limit are dropped in one
   `removeRange`, not one `removeAt(0)` each (quadratic on a large batch).
 - **Multiple databases** on `PostgreSQLContainer` and `MySQLContainer`:

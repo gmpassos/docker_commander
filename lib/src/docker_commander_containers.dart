@@ -158,15 +158,19 @@ class DockerContainerConfig<D extends DockerContainer> {
   /// stop, so a container left running would hold its ports (and, with
   /// `--rm`, never be removed).
   /// - Not shared: stopped.
-  /// - Shared, started by this run ([DockerContainer.isReused] `false`):
-  ///   stopped too (`force`), as no other run got it ready.
-  /// - Shared, attached to ([DockerContainer.isReused] `true`): only
-  ///   released. Other runs may be using it: never stopped here.
+  /// - Shared ([DockerContainer.isShared]), whether this run started it or
+  ///   attached to it: only released, never stopped here. Other runs (in
+  ///   this or other processes) may already be attached to it: a container
+  ///   without a Docker healthcheck is `running`, and attachable, right
+  ///   after `docker run -d`, before the run that started it finishes
+  ///   initializing it. A shared container left running is removed by its
+  ///   [DockerRunOptions.stopWhenProcessExits] watcher, or by an explicit
+  ///   `stop(force: true)`.
   /// Errors are logged, not thrown: the initialization error is the one
   /// reported.
   Future<void> _stopAfterFailedInitialize(D dockerContainer) async {
     try {
-      if (dockerContainer.isShared && dockerContainer.isReused) {
+      if (dockerContainer.isShared) {
         await dockerContainer.release();
       } else {
         await dockerContainer.stop(force: true);

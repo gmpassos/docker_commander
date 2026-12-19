@@ -751,6 +751,12 @@ class DockerHostServer {
     String? outputAsLines = _getParameter(parameters, json, 'outputAsLines');
     String? outputLimit = _getParameter(parameters, json, 'outputLimit');
 
+    // The client has ready functions (which can't be sent): an attached
+    // shared runner replays the startup output for them (see
+    // [DockerHostLocal.run]). Absent from older clients: `false`.
+    var hasReadyFunction =
+        parseBool(_getParameter(parameters, json, 'hasReadyFunction')) ?? false;
+
     var options = _parseRunOptions(parameters, json);
 
     var ports = isNotEmptyString(portsLine) ? portsLine!.split(',') : null;
@@ -768,6 +774,7 @@ class DockerHostServer {
     }
 
     var runner = await _dockerHostLocal!.run(imageName,
+        replayStartupOutputOnAttach: hasReadyFunction,
         version: version,
         imageArgs: imageArgs,
         containerName: name,
@@ -793,6 +800,10 @@ class DockerHostServer {
       'id': runner.id,
       'ports': runner.ports,
       'reused': runner.isReused,
+      // Tells the client its ready functions see the startup output of a
+      // reused container (an older server doesn't send it: the client then
+      // treats a reused runner as ready at once).
+      'replaysStartupOutput': hasReadyFunction,
     };
   }
 

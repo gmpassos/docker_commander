@@ -373,7 +373,7 @@ Future<void> doRunOptionsTests(
       await container.stop(timeout: Duration(seconds: 5));
     });
 
-    test('reuse across sessions, and cleanupSession per session', () async {
+    test('reuse across sessions; cleanupSession never removes it', () async {
       config() => PostgreSQLContainerConfig(
             hostPort: 0,
             ephemeral: true,
@@ -394,11 +394,17 @@ Future<void> doRunOptionsTests(
       expect(second.id, equals(first.id));
       expect(second.hostPortFor(5432), equals(first.hostPortFor(5432)));
 
-      // The reused container belongs to the first session:
+      // A shared container belongs to no session: not even the session
+      // that started it removes it under the other one.
       expect(await other.cleanupSession(), isEmpty);
+      expect(await dockerCommander.cleanupSession(), isEmpty);
       expect(await dockerCommander.psContainerNames(), contains(first.name));
+      expect(second.isRunning, isTrue);
 
-      expect(await dockerCommander.cleanupSession(), contains(first.name));
+      // Removed explicitly:
+      expect(
+          await first.stop(force: true, timeout: Duration(seconds: 5)), isTrue);
+      await first.waitExit();
 
       // Nothing running with that config anymore: a new container, with
       // the same name (derived from the config).
@@ -406,6 +412,8 @@ Future<void> doRunOptionsTests(
       expect(third.isReused, isFalse);
       expect(third.name, equals(first.name));
       expect(third.id, isNot(equals(first.id)));
+
+      await third.stop(force: true, timeout: Duration(seconds: 5));
     });
 
     test('a shared runner: release, then stop(force: true)', () async {

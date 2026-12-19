@@ -138,8 +138,13 @@ class DockerRunOptions {
   ///   releases the runner, leaving the container running for the others;
   ///   `stop(force: true)` stops it for all (also after a release).
   ///   `DockerHost.stopRunners()` only releases them.
-  /// - A reused container keeps the session label of the run that started
-  ///   it (see `DockerCommander.cleanupSession`).
+  /// - A shared container has no session label ([labelSession]): it
+  ///   belongs to no session, so `DockerCommander.cleanupSession` never
+  ///   removes it, even for the session that started it. Remove it with
+  ///   [stopWhenProcessExits] or `stop(force: true)`.
+  /// - A runner whose `initializeContainer` fails (e.g. a database never
+  ///   accepting connections) only releases a shared container, even the
+  ///   one that started it: other runs may already be attached.
   /// - Only for `run`: `createContainer` ignores it.
   final bool? reuse;
 

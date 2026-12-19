@@ -319,9 +319,20 @@ class DockerHostLocal extends DockerHost {
     }
   }
 
+  /// See [DockerHost.run].
+  ///
+  /// - [replayStartupOutputOnAttach]: for a caller that checks readiness
+  ///   itself from this runner's output, with ready functions this host
+  ///   can't call (a remote client, through [DockerHostServer]). A run with
+  ///   [DockerRunOptions.reuse] that attaches to an already running
+  ///   container then follows its logs since the container started
+  ///   (`--since <State.StartedAt>`), so the caller's ready functions see
+  ///   the startup output, and this runner is ready at once (it has no
+  ///   ready functions of its own to wait on). Ignored otherwise.
   @override
   Future<DockerRunner> run(
     String image, {
+    bool replayStartupOutputOnAttach = false,
     String? version,
     List<String>? imageArgs,
     String? containerName,
@@ -389,7 +400,8 @@ class DockerHostLocal extends DockerHost {
           stdoutReadyFunction,
           stderrReadyFunction,
           outputReadyType,
-          hasReadyFunction: hasReadyFunction);
+          hasReadyFunction: hasReadyFunction,
+          replayStartupOutputOnAttach: replayStartupOutputOnAttach);
     }
 
     runOptions = defaultRunOptions.merge(runOptions);
@@ -476,14 +488,21 @@ class DockerHostLocal extends DockerHost {
   /// same moment, or an old one with that name being removed.
   static Duration sharedContainerWaitTimeout = Duration(minutes: 3);
 
-  /// How long a container with the shared name may stay `created` (created
-  /// but never started) before a run that didn't create it removes it.
+  /// How old (by its Docker `Created` time) a container with the shared
+  /// name must be, while still `created` (created but never started),
+  /// before a run that didn't create it removes it.
   ///
   /// `docker run -d` creates and starts the container in one command, so a
   /// container stays `created` only for a moment, unless the process that
   /// ran it was killed in between. Without this, such a leftover would
   /// block every later run until [sharedContainerWaitTimeout].
-  static Duration sharedContainerCreatedGracePeriod = Duration(seconds: 10);
+  ///
+  /// Deliberately long: a `created` container younger than this is never
+  /// removed, as the run that created it may still be starting it (a slow
+  /// Docker Desktop, a large image being set up), and removing it would
+  /// fail that run. Other runs keep waiting for it (bounded by
+  /// [sharedContainerWaitTimeout], which should stay longer than this).
+  static Duration sharedContainerCreatedGracePeriod = Duration(minutes: 2);
 
   /// The name of a container run with [DockerRunOptions.reuse] and no
   /// explicit name: derived from its [configHash] (see [computeConfigHash]),
@@ -508,8 +527,8 @@ class DockerHostLocal extends DockerHost {
       OutputReadyFunction stdoutReadyFunction,
       OutputReadyFunction stderrReadyFunction,
       OutputReadyType outputReadyType,
-      {required bool hasReadyFunction}) async {
-    // Computed before the session label, so other sessions match it:
+      {required bool hasReadyFunction,
+      required bool replayStartupOutputOnAttach}) async {
     var configHash =
         computeConfigHash(image, version, containerName, imageArgs, runOptions);
 
@@ -517,12 +536,20 @@ class DockerHostLocal extends DockerHost {
         ? containerName!.trim()
         : sharedContainerName(configHash);
 
-    runOptions = defaultRunOptions.merge(runOptions).merge(DockerRunOptions(
+    // Not [defaultRunOptions]: no session label. A shared container may be
+    // in use by several sessions (and processes), so it belongs to none:
+    // [DockerCommander.cleanupSession] of the session that started it must
+    // not remove it under the others. It's removed by its
+    // [DockerRunOptions.stopWhenProcessExits] watcher, or an explicit
+    // `stop(force: true)`. A session label given by the caller (a remote
+    // client sends its own) is dropped too.
+    runOptions = _withoutSessionLabel(runOptions).merge(DockerRunOptions(
         labels: {DockerRunOptions.labelConfigHash: configHash}));
 
     var imageResolved = DockerHost.resolveImage(image, version);
 
-    Future<DockerRunner> attach(String containerId, {required bool isReused}) =>
+    Future<DockerRunner> attach(String containerId,
+            {required bool isReused, bool restarted = false}) =>
         _attachRunner(
             instanceID,
             name,
@@ -535,7 +562,9 @@ class DockerHostLocal extends DockerHost {
             stderrReadyFunction,
             outputReadyType,
             isReused: isReused,
-            hasReadyFunction: hasReadyFunction);
+            restarted: restarted,
+            hasReadyFunction: hasReadyFunction,
+            replayStartupOutputOnAttach: replayStartupOutputOnAttach);
 
     var deadline = DateTime.now().add(sharedContainerWaitTimeout);
     var retry = 0;
@@ -545,10 +574,10 @@ class DockerHostLocal extends DockerHost {
     // or never starts is reported as an error, not hidden by removing and
     // starting it again until the timeout.
     //
-    // The ID of the stopped container this run removed (or is removing):
-    // only an exited container with ANOTHER ID means a new one crashed.
-    // The same ID seen again is the one being removed, by this run or by
-    // Docker itself (`--rm`), not a crash.
+    // The ID of the stopped container (no `--rm`) this run removed (or is
+    // removing): only an exited container with ANOTHER ID means a new one
+    // crashed. The same ID seen again is the one being removed, not a
+    // crash. A `--rm` container is never counted (see its case below).
     String? exitedRemovedId;
     var staleCreatedRemoved = false;
 
@@ -598,6 +627,22 @@ class DockerHostLocal extends DockerHost {
             // With a Docker healthcheck, waits until it passes: the run that
             // started it may still be initializing it.
             if (state.health != 'starting') {
+              if (exitedStartedId == state.id) {
+                // This run started it again (`docker start`, see below): it
+                // is its starter, as for a container it ran, so not
+                // `isReused` (it configures the network host mapping, and
+                // reports a started container), and it spawns the
+                // [DockerRunOptions.stopWhenProcessExits] watcher (another
+                // one may still watch it from its first start: both remove
+                // it by ID, harmless). It's still shared (`isShared`):
+                // `stop()` and a failed initialization only release it.
+                var stopWhenProcessExits = runOptions.stopWhenProcessExits;
+                if (stopWhenProcessExits != null) {
+                  await spawnContainerReaper(
+                      dockerBinaryPath!, stopWhenProcessExits, state.id);
+                }
+                return attach(state.id, isReused: false, restarted: true);
+              }
               return attach(state.id, isReused: true);
             }
           case 'exited' when hasExplicitName && !state.autoRemove:
@@ -625,6 +670,19 @@ class DockerHostLocal extends DockerHost {
                   '${'${result.stderr}'.trim()}');
             }
             exitedStartedId = state.id;
+          case 'exited' || 'dead' when state.autoRemove:
+            // Run with `--rm`: Docker is removing it (e.g. stopped by
+            // another process's `stop(force: true)`), which takes a moment.
+            // Never a crash loop here: this run didn't start it (a run that
+            // starts a container returns at once, and its own runner
+            // reports an exit before ready), so it only waits for the name
+            // to be free, then starts a new one, bounded by
+            // [sharedContainerWaitTimeout]. Removing it too (by ID) only
+            // hurries that; failing is fine (already being removed).
+            _log.info('Shared container `$name` exited '
+                '(exit code: ${state.exitCode}), waiting for its removal '
+                '(`--rm`)');
+            await DockerCMD.removeContainer(this, state.id, force: true);
           case 'exited' || 'dead':
             if (exitedRemovedId != null && exitedRemovedId != state.id) {
               // Another container, started (by this or another run) since
@@ -655,8 +713,24 @@ class DockerHostLocal extends DockerHost {
             if (createdSeenId != state.id) {
               createdSeenId = state.id;
               createdSeenAt = DateTime.now();
-            } else if (DateTime.now().difference(createdSeenAt!) >
-                sharedContainerCreatedGracePeriod) {
+            }
+            // Its age: by its Docker `Created` time, or at least as long as
+            // this run has seen it `created` (a lower bound of its real
+            // age, which also covers a `Created` time that can't be parsed,
+            // or a Docker clock ahead of this one). Never removed younger
+            // than the grace period: the run that created it may still be
+            // starting it. (A Docker clock behind this one by more than the
+            // grace period would make it look older: not a practical
+            // concern, the Docker VM's clock is kept in sync.)
+            var now = DateTime.now();
+            var seenFor = now.difference(createdSeenAt!);
+            var createdAt = state.createdAt;
+            var createdAge =
+                createdAt != null ? now.difference(createdAt) : null;
+            var age = createdAge != null && createdAge > seenFor
+                ? createdAge
+                : seenFor;
+            if (age > sharedContainerCreatedGracePeriod) {
               if (staleCreatedRemoved) {
                 throw StateError('Shared container `$name` stays `created` '
                     '(never started) for more than '
@@ -665,9 +739,10 @@ class DockerHostLocal extends DockerHost {
               }
               // Not started by now: left by a run killed between creating
               // and starting it. Removed so this run can start it.
-              _log.warning('Removing shared container `$name` stuck in '
-                  '`created` for more than '
-                  '${sharedContainerCreatedGracePeriod.inSeconds}s');
+              _log.warning('Removing shared container `$name` still '
+                  '`created` (never started) ${age.inSeconds}s after its '
+                  'creation (grace period: '
+                  '${sharedContainerCreatedGracePeriod.inSeconds}s)');
               await DockerCMD.removeContainer(this, state.id, force: true);
               staleCreatedRemoved = true;
             }
@@ -702,7 +777,7 @@ class DockerHostLocal extends DockerHost {
           // without a healthcheck; `index` gives an empty value instead.
           '{{with index .State "Health"}}{{.Status}}{{end}}|'
           '{{index .Config.Labels "${DockerRunOptions.labelConfigHash}"}}|'
-          '{{.HostConfig.AutoRemove}}',
+          '{{.HostConfig.AutoRemove}}|{{.Created}}',
       name,
     ]);
     if (result.exitCode != 0) {
@@ -725,6 +800,9 @@ class DockerHostLocal extends DockerHost {
       health: part(3),
       configHash: part(4),
       autoRemove: part(5) == 'true',
+      // RFC 3339 with nanoseconds (`2026-01-02T03:04:05.123456789Z`):
+      // `DateTime.tryParse` keeps the microseconds. `null` if unparseable.
+      createdAt: DateTime.tryParse(part(6)),
     );
   }
 
@@ -924,9 +1002,13 @@ class DockerHostLocal extends DockerHost {
   /// - [containerId]: the ID of that container, as [_runShared] found or
   ///   started it. Its logs and its exit are followed by ID, not by name.
   /// - [isReused]: `false` for the run that started the container.
+  /// - [restarted]: this run started the stopped container again
+  ///   (`docker start`, see [_runShared]); [isReused] is then `false`.
+  /// - [replayStartupOutputOnAttach]: see [run].
   ///
-  /// The run that started the container follows its logs from the start,
-  /// and waits for its output to be ready as a plain [run] does.
+  /// The run that started the container follows its logs from the start
+  /// (from its last start, if [restarted]), and waits for its output to be
+  /// ready as a plain [run] does.
   ///
   /// A run that attaches to a container already running doesn't keep its
   /// past output: replaying the whole log into every attached runner's
@@ -959,13 +1041,27 @@ class DockerHostLocal extends DockerHost {
       OutputReadyFunction stderrReadyFunction,
       OutputReadyType outputReadyType,
       {required bool isReused,
-      required bool hasReadyFunction}) async {
+      required bool restarted,
+      required bool hasReadyFunction,
+      required bool replayStartupOutputOnAttach}) async {
     // For an attached run: follow from now on only (`--tail 0`), or since
     // the container started (`--since`), see above.
     var followFromNow = false;
     String? followSince;
 
-    if (isReused) {
+    if (restarted) {
+      // Started again by this run (`docker start`): its log still holds
+      // the output of its previous run(s), whose ready lines must not make
+      // this runner ready before the new start is. Only the output since
+      // this start is followed (or the whole log, if the inspect fails).
+      followSince = await _containerStartedAt(containerId);
+    } else if (isReused && replayStartupOutputOnAttach) {
+      // The caller checks readiness itself (a remote client, see [run]):
+      // the startup output is replayed for its ready functions, and this
+      // runner, with none of its own, is ready at once.
+      followSince = await _containerStartedAt(containerId);
+      outputReadyType = OutputReadyType.startsReady;
+    } else if (isReused) {
       if (!hasReadyFunction) {
         followFromNow = true;
       } else {
@@ -1225,13 +1321,7 @@ class DockerHostLocal extends DockerHost {
       String? containerName,
       List<String>? imageArgs,
       DockerRunOptions options) {
-    var labels = options.labels;
-    if (labels != null && labels.containsKey(DockerRunOptions.labelSession)) {
-      options = DockerRunOptions.fromJson({
-        ...options.toJson(),
-        'labels': {...labels}..remove(DockerRunOptions.labelSession),
-      });
-    }
+    options = _withoutSessionLabel(options);
 
     var key = [
       DockerHost.resolveImage(image, version),
@@ -1254,6 +1344,22 @@ class DockerHostLocal extends DockerHost {
     }
 
     return fnv1a(0x811c9dc5) + fnv1a(0x050c5d1f);
+  }
+
+  /// Returns [options] without the [DockerRunOptions.labelSession] label.
+  /// Used by [computeConfigHash] (any session finds the same container) and
+  /// by [_runShared]: a shared container belongs to no session, so
+  /// [DockerCommander.cleanupSession] of the session that started it never
+  /// removes it while other sessions use it.
+  static DockerRunOptions _withoutSessionLabel(DockerRunOptions options) {
+    var labels = options.labels;
+    if (labels == null || !labels.containsKey(DockerRunOptions.labelSession)) {
+      return options;
+    }
+    return DockerRunOptions.fromJson({
+      ...options.toJson(),
+      'labels': {...labels}..remove(DockerRunOptions.labelSession),
+    });
   }
 
   Future<void> _configureContainerNetwork(
@@ -2162,11 +2268,17 @@ class _SharedContainerState {
   /// it when it stops, so it holds nothing worth keeping.
   final bool autoRemove;
 
+  /// When Docker created it (`Created`), or `null` if it can't be parsed.
+  /// Tells a `created` container left by a killed run from one being
+  /// started (see [DockerHostLocal.sharedContainerCreatedGracePeriod]).
+  final DateTime? createdAt;
+
   _SharedContainerState(
       {required this.id,
       required this.status,
       required this.exitCode,
       required this.health,
       required this.configHash,
-      required this.autoRemove});
+      required this.autoRemove,
+      required this.createdAt});
 }

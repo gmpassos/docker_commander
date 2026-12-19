@@ -265,6 +265,49 @@ Future<void> main() async {
       }
     });
 
+    test('a `created` container younger than the grace period is never removed',
+        () async {
+      var dc = await newCommander();
+      var (name, hash) = await sharedIdentity(dc);
+
+      // As if another run's `docker run -d` were still starting it:
+      await docker([
+        'create',
+        '--name',
+        name,
+        '--label',
+        '${DockerRunOptions.labelConfigHash}=$hash',
+        '--label',
+        '$testLabel=$key',
+        'alpine',
+        'sleep',
+        '600',
+      ]);
+      var id = await docker(['container', 'inspect', '-f', '{{.Id}}', name]);
+
+      var gracePeriod = DockerHostLocal.sharedContainerCreatedGracePeriod;
+      var waitTimeout = DockerHostLocal.sharedContainerWaitTimeout;
+      DockerHostLocal.sharedContainerCreatedGracePeriod = Duration(minutes: 1);
+      DockerHostLocal.sharedContainerWaitTimeout = Duration(seconds: 4);
+      try {
+        // Waits for it (here, until the wait timeout), never removes it:
+        await expectLater(
+            runAlpineShared(dc), throwsA(isA<TimeoutException>()));
+        expect(
+            await docker([
+              'container',
+              'inspect',
+              '-f',
+              '{{.Id}} {{.State.Status}}',
+              name
+            ]),
+            equals('$id created'));
+      } finally {
+        DockerHostLocal.sharedContainerCreatedGracePeriod = gracePeriod;
+        DockerHostLocal.sharedContainerWaitTimeout = waitTimeout;
+      }
+    });
+
     test('a stopped container is removed once and started again', () async {
       var dc = await newCommander();
       var (name, hash) = await sharedIdentity(dc);
@@ -463,7 +506,7 @@ Future<void> main() async {
             imageArgs: ['sh', '-c', 'echo started; sleep 600'],
             options: DockerRunOptions(
                 reuse: true, cleanContainer: false, labels: {testLabel: key}),
-            stdoutReadyFunction: (output, data) => true,
+            stdoutReadyFunction: (output, data) => '$data'.contains('started'),
           ))!;
 
       var first = await runKept();
@@ -481,8 +524,13 @@ Future<void> main() async {
 
       // Started again, not removed: same container, same data.
       var second = await runKept();
-      expect(second.isReused, isTrue);
+      // This run started it again: its starter (not reused), still shared.
+      expect(second.isReused, isFalse);
+      expect(second.isShared, isTrue);
       expect(second.id, equals(id));
+      // Follows the output since this start only: the previous run's ready
+      // line isn't replayed (it would make the runner ready too early).
+      expect('started'.allMatches(second.stdout!.asString), hasLength(1));
       expect(await dc.isContainerRunning(name), isTrue);
       expect(await docker(['exec', name, 'ls', '/kept-data']),
           equals('/kept-data'));
@@ -516,17 +564,38 @@ Future<void> main() async {
         expect(names, isEmpty);
       });
 
-      test('a shared container this run started is stopped', () async {
-        var dc = await newCommander();
-        await expectLater(failingConfig(fail: true).run(dc), throwsStateError);
+      test('a shared container this run started is only released', () async {
+        var dc1 = await newCommander();
+        var dc2 = await newCommander();
 
+        // Another run attaches while the first one is still initializing
+        // it (no healthcheck: `running` right after `docker run -d`):
+        var starting = _InitFailingConfig(
+          fail: true,
+          initializeDelay: Duration(seconds: 3),
+          options: DockerRunOptions(reuse: true, labels: {testLabel: key}),
+        ).run(dc1);
+
+        String? name;
         var deadline = DateTime.now().add(Duration(seconds: 20));
-        var names = await dc.listContainersByLabel({testLabel: key});
-        while (names!.isNotEmpty && DateTime.now().isBefore(deadline)) {
-          await Future.delayed(Duration(milliseconds: 200));
-          names = await dc.listContainersByLabel({testLabel: key});
+        while (name == null && DateTime.now().isBefore(deadline)) {
+          var names = await dc2.listContainersByLabel({testLabel: key});
+          if (names != null && names.isNotEmpty) {
+            name = names.first;
+          } else {
+            await Future.delayed(Duration(milliseconds: 100));
+          }
         }
-        expect(names, isEmpty);
+        expect(name, isNotNull);
+
+        var attached = await failingConfig(fail: false).run(dc2);
+        expect(attached.isReused, isTrue);
+
+        // The starter's initialization fails: it doesn't stop the container
+        // the attached run is using.
+        await expectLater(starting, throwsStateError);
+        expect(await dc2.isContainerRunning(attached.name), isTrue);
+        expect(attached.isRunning, isTrue);
       });
 
       test('a shared container attached to is only released', () async {
@@ -955,13 +1024,18 @@ Future<void> main() async {
 class _InitFailingConfig extends DockerContainerConfig<DockerContainer> {
   final bool fail;
 
-  _InitFailingConfig({required this.fail, super.options})
+  /// How long [initializeContainer] takes before failing (or succeeding):
+  /// lets another run attach to the container meanwhile.
+  final Duration? initializeDelay;
+
+  _InitFailingConfig({required this.fail, this.initializeDelay, super.options})
       : super('alpine',
             imageArgs: ['sh', '-c', 'echo started; sleep 600'],
             stdoutReadyFunction: (output, data) => true);
 
   @override
   Future<bool> initializeContainer(DockerContainer dockerContainer) async {
+    if (initializeDelay != null) await Future.delayed(initializeDelay!);
     if (fail) throw StateError('Initialization failed (test)');
     return true;
   }

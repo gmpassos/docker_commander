@@ -268,6 +268,12 @@ class DockerCommander extends DockerCMDExecutor {
   /// Removes the containers started by this [session]
   /// (see [DockerRunOptions.labelSession]).
   /// Returns the names of the removed containers.
+  ///
+  /// Shared containers ([DockerRunOptions.reuse]) carry no session label,
+  /// so they're never removed here, even by the session that started them:
+  /// other sessions (and processes) may be using them. They're removed by
+  /// their [DockerRunOptions.stopWhenProcessExits] watcher, or by an
+  /// explicit `stop(force: true)` of one of their runners.
   Future<List<String>> cleanupSession() async => removeContainersByLabel(
       {DockerRunOptions.labelSession: '${dockerHost.session}'});
 
