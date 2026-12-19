@@ -248,24 +248,50 @@ abstract class DockerHost extends DockerCMDExecutor {
   /// Matches a secret assigned to a name containing `password`, `passwd`,
   /// `pwd`, `secret` or `token` (any case): `POSTGRES_PASSWORD=x`,
   /// `MYSQL_PWD=x`, `--password=x`, `PGPASSWORD="x"`. Group 1 is the name
-  /// and `=`, kept; the value (quoted, or up to a space, `&`, `;`, `,` or
-  /// quote) is replaced. See [redactSecrets].
+  /// and `=`, kept; the value (quoted, with escaped quotes allowed, or up
+  /// to a space, `&`, `;`, `,` or quote) is replaced. See [redactSecrets].
   static final RegExp _secretAssignmentPattern = RegExp(
-      r'''(\b[A-Za-z0-9_.-]*(?:password|passwd|pwd|secret|token)[A-Za-z0-9_.-]*=)("[^"]*"|'[^']*'|[^\s&;,"']+)''',
+      r'''(\b[A-Za-z0-9_.-]*(?:password|passwd|pwd|secret|token)[A-Za-z0-9_.-]*=)("(?:[^"\\]|\\.)*"|'[^']*'|[^\s&;,"']+)''',
       caseSensitive: false);
 
-  /// Matches a JSON property with such a name: `"password": "x"`.
+  /// Matches a JSON property with such a name: `"password": "x"`. Both
+  /// strings may hold escaped characters (`\"`), as JSON encodes them: a
+  /// value stopping at its first `\"` would leave the rest in the log.
   static final RegExp _secretJSONPropertyPattern = RegExp(
-      r'''("[^"]*(?:password|passwd|pwd|secret|token)[^"]*"\s*:\s*)"[^"]*"''',
+      r'''("(?:[^"\\]|\\.)*(?:password|passwd|pwd|secret|token)(?:[^"\\]|\\.)*"\s*:\s*)"(?:[^"\\]|\\.)*"''',
+      caseSensitive: false);
+
+  /// Matches a whole command-line argument that assigns a secret (a name
+  /// as in [_secretAssignmentPattern], then `=`): group 1 is the name and
+  /// `=`. See [redactSecretArgs].
+  static final RegExp _secretArgumentPattern = RegExp(
+      r'''^([A-Za-z0-9_.-]*(?:password|passwd|pwd|secret|token)[A-Za-z0-9_.-]*=)''',
       caseSensitive: false);
 
   /// Returns [text] (a command line, or a request logged by the server)
   /// with the values of secret assignments replaced by `***`, so logs
   /// don't expose them (like the database passwords of the containers'
   /// environment, or of the commands run inside them).
+  ///
+  /// In free text the end of a value is a guess (a space, `,`, `&`, `;`):
+  /// for command arguments, prefer [redactSecretArgs].
   static String redactSecrets(String text) => text
       .replaceAllMapped(_secretAssignmentPattern, (m) => '${m[1]}***')
       .replaceAllMapped(_secretJSONPropertyPattern, (m) => '${m[1]}"***"');
+
+  /// Returns the command arguments [args] redacted one by one, for a log
+  /// line: an argument that assigns a secret (`POSTGRES_PASSWORD=a,b c`,
+  /// `--password=x`) keeps only its name (`POSTGRES_PASSWORD=***`), as
+  /// everything after `=` is the value, whatever characters it has. Any
+  /// other argument goes through [redactSecrets] (e.g. a `sh -c` script
+  /// with an assignment inside).
+  static List<String> redactSecretArgs(List<String> args) => [
+        for (var arg in args)
+          switch (_secretArgumentPattern.firstMatch(arg)) {
+            var m? => '${m[1]}***',
+            null => redactSecrets(arg),
+          },
+      ];
 
   static OutputReadyType resolveOutputReadyType(
       OutputReadyFunction? stdoutReadyFunction,
@@ -484,7 +510,7 @@ abstract class DockerHost extends DockerCMDExecutor {
     cmdArgs.add(containerInfos.image!);
 
     _log.info(
-        'Service create[CMD]>\t${DockerHost.redactSecrets(cmdArgs.join(' '))}');
+        'Service create[CMD]>\t${DockerHost.redactSecretArgs(cmdArgs).join(' ')}');
 
     var process = await command('service', cmdArgs);
     if (process == null) return null;
@@ -1109,22 +1135,25 @@ class OutputStream<T> {
     _notifyWaitingData(entries);
   }
 
+  /// Drops the oldest entries over [limit], in one [List.removeRange]: one
+  /// `removeAt(0)` per entry shifts the whole buffer each time, quadratic
+  /// when a large batch arrives at once (like a whole log snapshot).
   void _checkDataLimit() {
-    if (limit > 0) {
-      if (stringData) {
-        while (_data.length > limit) {
-          var content = _data.removeAt(0);
-          ++_dataRemoved;
-          _contentRemoved += content.toString().length;
-        }
-      } else {
-        while (_data.length > limit) {
-          _data.removeAt(0);
-          ++_dataRemoved;
-          ++_contentRemoved;
-        }
+    if (limit <= 0) return;
+
+    var excess = _data.length - limit;
+    if (excess <= 0) return;
+
+    if (stringData) {
+      for (var i = 0; i < excess; ++i) {
+        _contentRemoved += _data[i].toString().length;
       }
+    } else {
+      _contentRemoved += excess;
     }
+
+    _data.removeRange(0, excess);
+    _dataRemoved += excess;
   }
 
   int _computeDataContentSize(List<T> data) {

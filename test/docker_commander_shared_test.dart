@@ -438,6 +438,112 @@ Future<void> main() async {
       expect(await dc.isContainerRunning(other.name), isTrue);
     });
 
+    test('exit code of a shared container that exits at once (`--rm`)',
+        () async {
+      var dc = await newCommander();
+
+      // Exits (and is removed) right after `docker run -d`: `docker wait`
+      // must already be waiting on its ID, not start after a lookup by
+      // name that finds nothing.
+      for (var i = 0; i < 3; ++i) {
+        var container =
+            await runAlpineShared(dc, script: 'echo started-$i; exit 5');
+        expect(await container.waitExit(), equals(5), reason: 'run $i');
+      }
+    });
+
+    test('a stopped container with an explicit name and no `--rm` is kept',
+        () async {
+      var dc = await newCommander();
+      var name = 'docker_commander-test-kept-$key';
+
+      Future<DockerContainer> runKept() async => (await dc.run(
+            'alpine',
+            containerName: name,
+            imageArgs: ['sh', '-c', 'echo started; sleep 600'],
+            options: DockerRunOptions(
+                reuse: true, cleanContainer: false, labels: {testLabel: key}),
+            stdoutReadyFunction: (output, data) => true,
+          ))!;
+
+      var first = await runKept();
+      expect(first.isReused, isFalse);
+      var id = first.id;
+      // Data kept in the container (as in an anonymous volume):
+      expect(await docker(['exec', name, 'touch', '/kept-data']), isEmpty);
+
+      expect(
+          await first.stop(force: true, timeout: Duration(seconds: 1)), isTrue);
+      expect(
+          await docker(
+              ['container', 'inspect', '-f', '{{.State.Status}}', name]),
+          equals('exited'));
+
+      // Started again, not removed: same container, same data.
+      var second = await runKept();
+      expect(second.isReused, isTrue);
+      expect(second.id, equals(id));
+      expect(await dc.isContainerRunning(name), isTrue);
+      expect(await docker(['exec', name, 'ls', '/kept-data']),
+          equals('/kept-data'));
+    });
+
+    group('initialization failure', () {
+      /// An `alpine` config whose [initializeContainer] throws if [fail]:
+      /// [fail] isn't a Docker argument, so both kinds share a container.
+      DockerContainerConfig failingConfig({required bool fail}) =>
+          _InitFailingConfig(
+            fail: fail,
+            options: DockerRunOptions(reuse: true, labels: {testLabel: key}),
+          );
+
+      test('a non-shared container is stopped', () async {
+        var dc = await newCommander();
+        await expectLater(
+            _InitFailingConfig(
+              fail: true,
+              options: DockerRunOptions(labels: {testLabel: key}),
+            ).run(dc),
+            throwsStateError);
+
+        // Stopped, and removed (`--rm`): its port isn't held.
+        var deadline = DateTime.now().add(Duration(seconds: 20));
+        var names = await dc.listContainersByLabel({testLabel: key});
+        while (names!.isNotEmpty && DateTime.now().isBefore(deadline)) {
+          await Future.delayed(Duration(milliseconds: 200));
+          names = await dc.listContainersByLabel({testLabel: key});
+        }
+        expect(names, isEmpty);
+      });
+
+      test('a shared container this run started is stopped', () async {
+        var dc = await newCommander();
+        await expectLater(failingConfig(fail: true).run(dc), throwsStateError);
+
+        var deadline = DateTime.now().add(Duration(seconds: 20));
+        var names = await dc.listContainersByLabel({testLabel: key});
+        while (names!.isNotEmpty && DateTime.now().isBefore(deadline)) {
+          await Future.delayed(Duration(milliseconds: 200));
+          names = await dc.listContainersByLabel({testLabel: key});
+        }
+        expect(names, isEmpty);
+      });
+
+      test('a shared container attached to is only released', () async {
+        var dc1 = await newCommander();
+        var dc2 = await newCommander();
+
+        var first = await failingConfig(fail: false).run(dc1);
+        expect(first.isReused, isFalse);
+
+        await expectLater(failingConfig(fail: true).run(dc2), throwsStateError);
+
+        // Still running for the run that started it:
+        expect(await dc1.isContainerRunning(first.name), isTrue);
+        expect(first.isRunning, isTrue);
+      });
+    });
+
     test('stopWhenProcessExits never removes a newer same-named container',
         () async {
       var dc = await newCommander();
@@ -661,6 +767,36 @@ Future<void> main() async {
       expect(logs.where((m) => m.contains(password)), isEmpty);
     });
 
+    // With an init process, PID 1 is `/sbin/docker-init --
+    // docker-entrypoint.sh ...` for the container's whole life: readiness
+    // must not take it for the entrypoint still running.
+    test('PostgreSQL: with an init process (`--init`)', () async {
+      var sw = Stopwatch()..start();
+      var c = await PostgreSQLContainerConfig(
+        ephemeral: true,
+        options: DockerRunOptions(init: true),
+      ).run(dockerCommander);
+
+      expect(
+          await c.execAndWaitExit(
+              'sh', ['-c', 'grep -q docker-init /proc/1/cmdline']),
+          equals(0),
+          reason: 'PID 1 is the init process');
+      expect(sw.elapsed, lessThan(defaultReadyForConnectionsTimeout));
+      expect(await c.runSQL('SELECT 1 AS one'), contains('one'));
+    });
+
+    test('MySQL: with an init process (`--init`)', () async {
+      var sw = Stopwatch()..start();
+      var c = await MySQLContainerConfig(
+        ephemeral: true,
+        options: DockerRunOptions(init: true),
+      ).run(dockerCommander);
+
+      expect(sw.elapsed, lessThan(defaultReadyForConnectionsTimeout));
+      expect(await c.listDatabases(), contains('mydb'));
+    });
+
     test('MySQL: port from settings', () async {
       var c = await MySQLContainerConfig(
         ephemeral: true,
@@ -811,4 +947,22 @@ Future<void> main() async {
           c.runSQL('SELECT 1', database: r'x;rm -rf /'), throwsArgumentError);
     });
   }, skip: !dockerRunning);
+}
+
+/// An `alpine` container config whose [initializeContainer] throws when
+/// [fail] is `true`, as a database config does when its server never
+/// accepts connections. Used by the "initialization failure" tests.
+class _InitFailingConfig extends DockerContainerConfig<DockerContainer> {
+  final bool fail;
+
+  _InitFailingConfig({required this.fail, super.options})
+      : super('alpine',
+            imageArgs: ['sh', '-c', 'echo started; sleep 600'],
+            stdoutReadyFunction: (output, data) => true);
+
+  @override
+  Future<bool> initializeContainer(DockerContainer dockerContainer) async {
+    if (fail) throw StateError('Initialization failed (test)');
+    return true;
+  }
 }

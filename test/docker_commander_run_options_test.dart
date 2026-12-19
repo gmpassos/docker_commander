@@ -1,5 +1,8 @@
 @Tags(['no_docker'])
 @TestOn('vm')
+import 'dart:async';
+import 'dart:convert';
+
 import 'package:docker_commander/docker_commander_vm.dart';
 import 'package:test/test.dart';
 
@@ -531,6 +534,60 @@ void main() {
           DockerHost.redactSecrets(
               '{"user": "u", "password": "p", "Env": ["DB_SECRET=z"]}'),
           equals('{"user": "u", "password": "***", "Env": ["DB_SECRET=***"]}'));
+      // Escaped quotes inside the value (and the name) don't end it early:
+      expect(
+          DockerHost.redactSecrets(
+              r'{"password": "a\"b,c", "x\"token": "t\\\"u", "n": 1}'),
+          equals(r'{"password": "***", "x\"token": "***", "n": 1}'));
+      expect(DockerHost.redactSecrets(r'PGPASSWORD="a\" b"; psql'),
+          equals('PGPASSWORD=***; psql'));
+    });
+
+    test('per argument', () {
+      expect(
+          DockerHost.redactSecretArgs([
+            'run',
+            '-e',
+            'POSTGRES_PASSWORD=abc,def ghi&j;k',
+            '-e',
+            'POSTGRES_USER=postgres',
+            '--password=p,q',
+            'sh',
+            '-c',
+            'echo 1; MYSQL_PWD=x mysql',
+          ]).join(' '),
+          equals('run -e POSTGRES_PASSWORD=*** -e POSTGRES_USER=postgres '
+              '--password=*** sh -c echo 1; MYSQL_PWD=*** mysql'));
+    });
+  });
+
+  group('OutputStream limit', () {
+    test('trims the oldest entries of a large batch at once', () {
+      var lines = OutputStream<String>(OutputStreamType.stdout, utf8, true, 3,
+          (output, data) => false, Completer<bool>());
+
+      // A batch much larger than the limit (as a whole log snapshot):
+      lines.addAll([for (var i = 0; i < 100000; ++i) 'l$i\n']);
+      expect(lines.data, equals(['l99997\n', 'l99998\n', 'l99999\n']));
+      expect(lines.entriesRemoved, equals(99997));
+      expect(
+          lines.contentRemoved,
+          equals([for (var i = 0; i < 99997; ++i) 'l$i\n'.length]
+              .fold<int>(0, (a, b) => a + b)));
+
+      lines.add('x\n');
+      expect(lines.data, equals(['l99998\n', 'l99999\n', 'x\n']));
+      expect(lines.entriesRemoved, equals(99998));
+      // [OutputStream.getEntries] offsets count the removed entries:
+      expect(lines.getEntries(realOffset: 99999), equals(['l99999\n', 'x\n']));
+
+      var bytes = OutputStream<int>(OutputStreamType.stdout, utf8, false, 4,
+          (output, data) => false, Completer<bool>());
+      bytes.addAll(List.generate(1000000, (i) => i % 256));
+      // The last 4 of 1000000 entries (`i % 256`, i = 999996..999999):
+      expect(bytes.data, equals([60, 61, 62, 63]));
+      expect(bytes.entriesRemoved, equals(999996));
+      expect(bytes.contentRemoved, equals(999996));
     });
   });
 

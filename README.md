@@ -539,7 +539,9 @@ Also: `shmSize`, `cpus`, `ulimits`, `user`, `workdir`, `entrypoint`, `init`,
   running for the others; `stop(force: true)` stops it. An attaching run with
   ready functions waits until they accept the container's output (checked
   against its logs so far, without keeping them). A released runner's
-  `waitExit()` returns `null`; otherwise it's the container's exit code.
+  `waitExit()` returns `null`; otherwise it's the container's exit code. A
+  stopped container with an explicit name and `cleanContainer: false` is
+  started again (its data kept), not removed.
 - **Removed when a process exits:** `stopWhenProcessExits: pid` removes the
   container when that process exits, even if it's killed (a detached watcher,
   on the local host only). With `reuse`, a `dart test` run (one process for

@@ -289,8 +289,11 @@ class DockerHostServer {
       response = await _processOperation(request, operation, requestParameters,
           requestContentType, requestBody);
     } catch (e, s) {
+      // Redacted as the operation's log line (see [_processOperation]): a
+      // failed `run` would otherwise log its environment's passwords.
       _log.severe(
-          'Error processing request: $request > operation: $operation ; parameters: $requestParameters ; body: $requestBody',
+          DockerHost.redactSecrets(
+              'Error processing request: $request > operation: $operation ; parameters: $requestParameters ; body: $requestBody'),
           e,
           s);
     }

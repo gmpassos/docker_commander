@@ -1,5 +1,6 @@
 import 'dart:math' show Random;
 
+import 'package:logging/logging.dart';
 import 'package:swiss_knife/swiss_knife.dart';
 import 'package:version/version.dart';
 
@@ -7,6 +8,8 @@ import 'docker_commander_base.dart';
 import 'docker_commander_commands.dart';
 import 'docker_commander_host.dart';
 import 'docker_commander_run_options.dart';
+
+final _log = Logger('docker_commander/containers');
 
 /// Base class for pre-configured containers.
 class DockerContainerConfig<D extends DockerContainer> {
@@ -140,9 +143,41 @@ class DockerContainerConfig<D extends DockerContainer> {
 
     return dockerContainer.then((value) async {
       var d = value as D;
-      await initializeContainer(d);
+      try {
+        await initializeContainer(d);
+      } catch (_) {
+        await _stopAfterFailedInitialize(d);
+        rethrow;
+      }
       return d;
     });
+  }
+
+  /// Called by [run] when [initializeContainer] throws (e.g. a database
+  /// not accepting connections in time): the caller gets no container to
+  /// stop, so a container left running would hold its ports (and, with
+  /// `--rm`, never be removed).
+  /// - Not shared: stopped.
+  /// - Shared, started by this run ([DockerContainer.isReused] `false`):
+  ///   stopped too (`force`), as no other run got it ready.
+  /// - Shared, attached to ([DockerContainer.isReused] `true`): only
+  ///   released. Other runs may be using it: never stopped here.
+  /// Errors are logged, not thrown: the initialization error is the one
+  /// reported.
+  Future<void> _stopAfterFailedInitialize(D dockerContainer) async {
+    try {
+      if (dockerContainer.isShared && dockerContainer.isReused) {
+        await dockerContainer.release();
+      } else {
+        await dockerContainer.stop(force: true);
+      }
+    } catch (e, s) {
+      _log.warning(
+          "Can't stop container `${dockerContainer.name}` after its "
+          'initialization failed',
+          e,
+          s);
+    }
   }
 
   D? instantiateDockerContainer(DockerRunner runner) => null;
@@ -383,12 +418,30 @@ Future<bool> _waitUntilReady(DockerContainer container,
 /// server that stays (`pg_isready` and `mysqladmin ping` would accept
 /// it), then stop it. Images without that entrypoint always pass.
 ///
-/// `docker-entrypoin[t]`: the pattern doesn't match its own text, which is
-/// in the command line of this script's shell and of `grep` itself.
-/// `grep -s` ignores processes gone while reading `/proc`.
+/// A process runs the entrypoint if its program (argv[0], when executed
+/// directly) or its first argument (argv[1], as `bash
+/// /usr/local/bin/docker-entrypoint.sh postgres` after the shebang, or
+/// `gosu docker-entrypoint.sh ...` while it switches user) is named
+/// `docker-entrypoint*`. Not any command line containing the text: with
+/// an init process (`docker run --init`, [DockerRunOptions.init], or
+/// tini), PID 1 is `/sbin/docker-init -- docker-entrypoint.sh postgres`
+/// for the container's whole life, which would never pass. An init
+/// process (`docker-init`, `tini*`) is skipped anyway, also when run
+/// without `--` (`tini docker-entrypoint.sh`).
+///
+/// - In a subshell: `set --` and `exit` don't affect the calling script
+///   (whose `$1`... hold `pg_isready` arguments).
+/// - `set -f` (no globbing) once the `/proc` list is expanded: the words of
+///   a command line could otherwise expand as file patterns.
+/// - A process gone while reading `/proc` gives an empty command line.
 /// Used by the `waitReadyForConnections` of the database containers.
-const String _entrypointDoneCondition =
-    r'! grep -qs "docker-entrypoin[t]" /proc/[0-9]*/cmdline';
+const String _entrypointDoneCondition = r'''( '''
+    r'''for f in /proc/[0-9]*/cmdline; do '''
+    r'''set -f; set -- $(tr '\000' ' ' < "$f" 2>/dev/null); '''
+    r'''case "${1##*/}" in docker-init|tini|tini-*) continue;; esac; '''
+    r'''case "${1##*/}:${2##*/}" in '''
+    r'''docker-entrypoint*|*:docker-entrypoint*) exit 1;; esac; '''
+    r'''done; exit 0 )''';
 
 /// A database name accepted by the database containers' `createDatabase`,
 /// `dropDatabase`... and `database` parameters: ASCII letters, digits and

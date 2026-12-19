@@ -4,6 +4,7 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:docker_commander/docker_commander_vm.dart';
+import 'package:logging/logging.dart';
 import 'package:test/test.dart';
 
 import 'docker_commander_test_basics.dart';
@@ -55,13 +56,14 @@ Future<void> main() async {
   group('Remote shared runners', () {
     /// The processes (command lines) on this machine following the
     /// container [name] (or [id]): the server's runners (`docker logs
-    /// --follow <name>`), and their `docker wait <id>`.
+    /// --follow <id>`), and their `docker wait <id>`.
     Future<List<String>> serverRunnerProcesses(String name, String id) async {
       var result = await Process.run('ps', ['-ax', '-o', 'command']);
       return '${result.stdout}'
           .split('\n')
           .where((l) =>
-              (l.contains('logs --follow') && l.contains(name)) ||
+              (l.contains('logs --follow') &&
+                  (l.contains(id) || l.contains(name))) ||
               (l.contains(' wait ') && l.contains(id)))
           .toList();
     }
@@ -103,5 +105,46 @@ Future<void> main() async {
         await dockerCommander.close();
       }
     }, testOn: '!windows');
+
+    test('a failed request logs no secrets', () async {
+      const secret = 'remote-S3cret-41ab';
+
+      var listenPort = await preSetup();
+      var dockerCommander = DockerCommander(remoteHost(listenPort));
+      await dockerCommander.initialize();
+
+      // The name taken by a container of another configuration: the
+      // server's `run` throws, and logs the failed request.
+      var name = 'docker_commander-test-conflict-${dockerCommander.session}';
+      var occupier = await Process.run('docker',
+          ['run', '-d', '--rm', '--name', name, 'alpine', 'sleep', '600']);
+      expect(occupier.exitCode, equals(0));
+
+      var messages = <String>[];
+      var subscription = Logger.root.onRecord
+          .listen((r) => messages.add('${r.message} ${r.error ?? ''}'));
+
+      try {
+        try {
+          await dockerCommander.run(
+            'alpine',
+            containerName: name,
+            imageArgs: ['sh', '-c', 'echo started; sleep 600'],
+            environment: {'DB_PASSWORD': secret},
+            options: DockerRunOptions(reuse: true),
+          );
+        } catch (_) {
+          // The request fails; only its logs matter here.
+        }
+
+        expect(messages.where((m) => m.contains('Error processing request')),
+            isNotEmpty);
+        expect(messages.where((m) => m.contains(secret)), isEmpty);
+      } finally {
+        await subscription.cancel();
+        await Process.run('docker', ['rm', '-f', name]);
+        await dockerCommander.close();
+      }
+    });
   }, skip: !dockerRunning);
 }

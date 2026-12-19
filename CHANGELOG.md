@@ -15,23 +15,34 @@ per test file, removed when the run ends.
   buffer). Without ready functions, an attached runner follows from attach
   time (`docker logs --follow --tail 0`) and is ready at once. With ready
   functions, they're first checked against a one-shot snapshot of the logs
-  since the container started (then dropped): if ready, it follows from
-  attach time; if not (the container is still starting), it follows since
-  the container started (`--since <State.StartedAt>`) and is ready when they
+  since the container started (streamed, and read only until the output is
+  ready, so a long log isn't read to its end; then dropped): if ready, it
+  follows from attach time; if not (the container is still starting), it
+  follows since the container started (`--since <State.StartedAt>`) and is ready when they
   say so, as a plain run. It also waits for the container's Docker
   healthcheck, if any; the database configs then wait for `pg_isready` /
   `mysqladmin ping`.
   - A shared runner's `exitCode` / `waitExit()` are the container's exit
     code (from `docker wait`, also for a container removed on exit), not
-    those of its `docker logs --follow` process.
+    those of its `docker logs --follow` process. Both follow the container
+    by the ID the run started or found (never looked up again by name), and
+    `docker wait` starts before the logs are followed, so a container that
+    exits at once (and is removed, `--rm`) still reports its exit code.
   - Only a `docker run` failing because the name is in use counts as losing
     the race. Any other failure (e.g. a host port already allocated) throws
     a `StateError` with Docker's error at once, after removing the container
     that run created (by its ID, from the cidfile).
   - A container with that name but another config hash (an explicit name) is
     an error: it's never attached to nor removed.
-  - A stopped container with that name and hash (no `--rm`) is removed (by
-    ID) to free the name, once per run: if another container (another ID)
+  - A stopped container with that name and hash, given an explicit name and
+    run without `--rm` (`cleanContainer: false`), is kept on purpose (its
+    data, e.g. in an anonymous volume, outlives a stop): it's started again
+    (`docker start`, by ID) and attached to, never removed. If it stops
+    again after this run started it, the run throws a `StateError` with its
+    exit code and last log lines.
+  - Any other stopped container with that name and hash (the generated
+    name, or run with `--rm`) is removed (by ID) to free the name, once per
+    run: if another container (another ID)
     with that name is then found stopped too, the run throws a `StateError`
     with its exit code and last log lines (a container failing on start
     isn't restarted in a loop). The same container seen again (its removal
@@ -78,7 +89,18 @@ per test file, removed when the run ends.
   server, so the temporary server of the first-time setup doesn't count.
   Their configs wait for it (up to
   `defaultReadyForConnectionsTimeout`, 60s) after starting or attaching, and
-  throw a `StateError` if the server never accepts connections.
+  throw a `StateError` if the server never accepts connections. The
+  entrypoint counts as running only while a process's program or first
+  argument is `docker-entrypoint*`, and an init process (`docker-init` of
+  `DockerRunOptions(init: true)`, or `tini`) is skipped: with one, PID 1's
+  command line names the entrypoint for the container's whole life.
+- `DockerContainerConfig.run`: if `initializeContainer` throws (e.g. a
+  database never ready), the container is stopped before the error is
+  rethrown, so it doesn't keep running (and holding its ports) with no
+  caller to stop it. A shared container is stopped only if this run started
+  it; a run that attached to it only releases its runner.
+- `OutputStream`: the entries over its limit are dropped in one
+  `removeRange`, not one `removeAt(0)` each (quadratic on a large batch).
 - **Multiple databases** on `PostgreSQLContainer` and `MySQLContainer`:
   `createDatabase(name, {template})` (a template copy: PostgreSQL only; MySQL
   throws an `UnsupportedError`), `dropDatabase(name, {force})` (PostgreSQL:
@@ -104,8 +126,13 @@ per test file, removed when the run ends.
   `MYSQL_ROOT_PASSWORD`) instead of their command line, and the logged
   command lines (`run`, `create`, `exec`, `command`, the server's requests)
   have secret values redacted (`DockerHost.redactSecrets`: `*PASSWORD*=`,
-  `*PWD*=`, `*SECRET*=`, `*TOKEN*=`). The `docker inspect` JSON (with the
-  container's environment) is logged at `FINE`, redacted.
+  `*PWD*=`, `*SECRET*=`, `*TOKEN*=`). Command arguments are redacted one by
+  one (`DockerHost.redactSecretArgs`): everything after the `=` of a secret
+  argument, whatever it contains (`POSTGRES_PASSWORD=a,b c` →
+  `POSTGRES_PASSWORD=***`). JSON values with escaped quotes are redacted
+  whole. The server's log of a failed request is redacted too. The
+  `docker inspect` JSON (with the container's environment) is logged at
+  `FINE`, redacted.
 - `PostgreSQLContainer.runSQLScript`: the temporary script name has a random
   part (runs from other processes can share the container).
 
