@@ -1,3 +1,63 @@
+## 3.2.0
+
+Shared containers: one database server for a whole test run (all the test
+files of a `dart test` run, which runs them in one process), with a database
+per test file, removed when the run ends.
+
+- **Race-free reuse** (`DockerRunOptions(reuse: true)`): the container is named
+  after its config hash (`DockerHostLocal.sharedContainerName`), unless a name
+  is given, and started detached (`docker run -d`). `docker run --name`
+  refuses a name in use, so of runs starting at the same moment, in any
+  process, exactly one starts the container; the others wait until it runs
+  (`DockerHostLocal.sharedContainerWaitTimeout`) and attach to it. Every
+  runner, the starting one included, follows its logs.
+  - A container with that name but another config hash (an explicit name) is
+    an error: it's never attached to nor removed.
+  - A stopped container with that name and hash (no `--rm`) is removed to free
+    the name.
+- **Release on stop**: `DockerRunner.isShared` / `DockerContainer.isShared`: a
+  runner of a `reuse` run. `stop()` on a shared runner only releases it
+  (`release()`): it stops following the logs and is forgotten, and the
+  container keeps running for its other runners. `stop(force: true)` stops it
+  for all. Runners of other containers stop as before (their `release()` does
+  nothing and returns `false`).
+  - **Behavior change:** in 3.1.0 `stop()` stopped a reused container for all
+    its runners; pass `force: true` for that now.
+  - Through a remote host, `release()` only drops the client's runner.
+- **Removed when a process exits**:
+  `DockerRunOptions.stopWhenProcessExits` (a `pid` on the Docker host
+  machine): when a container is started (not when attached to), a detached
+  watcher waits until that process no longer exists, then runs
+  `docker rm -f`. It outlives the process that spawned it, also when killed
+  (`kill -9`). macOS/Linux: a `sh` loop on `kill -0`; Windows: a PowerShell
+  loop on `Get-Process`. `DockerHostLocal.spawnContainerReaper`.
+  - Not a Docker argument; part of the config hash (runs of other processes
+    get other containers), of `toJson` / `fromJson` and of the console
+    properties (`stop-when-process-exits`).
+  - A remote host refuses it (`ArgumentError`): the `pid` would be of another
+    machine.
+- **Readiness**: `PostgreSQLContainer.waitReadyForConnections` (`pg_isready`)
+  and `MySQLContainer.waitReadyForConnections` (`mysqladmin ping`), over TCP
+  inside the container, so the temporary server of the first-time setup
+  doesn't count. Their configs wait for it (up to
+  `defaultReadyForConnectionsTimeout`, 60s) after starting or attaching, and
+  throw a `StateError` if the server never accepts connections.
+- **Multiple databases** on `PostgreSQLContainer` and `MySQLContainer`:
+  `createDatabase(name, {template})` (a template copy: PostgreSQL only; MySQL
+  throws an `UnsupportedError`), `dropDatabase(name, {force})` (PostgreSQL:
+  `WITH (FORCE)`; MySQL: kills the database's connections first),
+  `listDatabases()` (without templates / system schemas) and
+  `databaseExists(name)`.
+  - `runSQL`, `runSQLScript`, `psqlCMD` and `mysqlCMD` take an optional
+    `database` (default: the config's).
+  - Names must match `databaseNamePattern` (ASCII letters, digits and `_`, not
+    starting with a digit, at most 63 characters), else an `ArgumentError`;
+    they're also quoted as identifiers.
+- `DockerHostLocal.getRunnerByName` prefers a running runner (several can
+  follow one shared container).
+- `PostgreSQLContainer.runSQLScript`: the temporary script name has a random
+  part (runs from other processes can share the container).
+
 ## 3.1.0
 
 - **`DockerRunOptions`**: every option of a `docker run` / `docker create`, in

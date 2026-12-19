@@ -400,10 +400,12 @@ Future<void> doRunOptionsTests(
 
       expect(await dockerCommander.cleanupSession(), contains(first.name));
 
-      // Nothing running with that config anymore: a new container.
+      // Nothing running with that config anymore: a new container, with
+      // the same name (derived from the config).
       var third = await config().run(dockerCommander);
       expect(third.isReused, isFalse);
-      expect(third.name, isNot(equals(first.name)));
+      expect(third.name, equals(first.name));
+      expect(third.id, isNot(equals(first.id)));
     });
 
     test('getContainerIDByName matches the exact name', () async {

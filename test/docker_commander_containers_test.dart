@@ -473,8 +473,8 @@ Future<void> main() async {
       expect(other.isReused, isFalse);
       expect(other.name, isNot(equals(first.name)));
 
-      await other.stop(timeout: Duration(seconds: 5));
-      await first.stop(timeout: Duration(seconds: 5));
+      await other.stop(timeout: Duration(seconds: 5), force: true);
+      await first.stop(timeout: Duration(seconds: 5), force: true);
       await first.waitExit();
     });
 

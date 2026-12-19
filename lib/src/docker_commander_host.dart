@@ -656,13 +656,28 @@ abstract class DockerRunner extends DockerProcess {
   /// already running (see [DockerRunOptions.reuse]).
   bool get isReused;
 
+  /// Returns `true` if this runner's container can be shared with other
+  /// runners: it was run with [DockerRunOptions.reuse], whether this runner
+  /// started it or attached to it. [stop] only releases a shared runner.
+  bool get isShared => false;
+
   /// Stops this container.
-  Future<bool> stop({Duration? timeout}) =>
-      dockerHost.stopByInstanceID(instanceID, timeout: timeout);
+  ///
+  /// A [isShared] runner is only released (see [release]): the container
+  /// keeps running for the other runners attached to it. Pass [force] to
+  /// really stop it, for all of them.
+  Future<bool> stop({Duration? timeout, bool force = false}) {
+    if (isShared && !force) return release();
+    return dockerHost.stopByInstanceID(instanceID, timeout: timeout);
+  }
+
+  /// Releases this runner without stopping its container: stops following
+  /// its output and forgets it. Returns `true` if released.
+  Future<bool> release();
 
   @override
   String toString() {
-    return 'DockerRunner{id: $id, instanceID: $instanceID, containerName: $containerName, ready: $isReady, reused: $isReused, dockerHost: $dockerHost}';
+    return 'DockerRunner{id: $id, instanceID: $instanceID, containerName: $containerName, ready: $isReady, reused: $isReused, shared: $isShared, dockerHost: $dockerHost}';
   }
 }
 

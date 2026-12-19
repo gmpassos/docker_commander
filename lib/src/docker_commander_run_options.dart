@@ -113,15 +113,44 @@ class DockerRunOptions {
   final List<String>? extraArgs;
 
   /// Reuses a running container started with the same image and options,
-  /// instead of starting a new one. Not a Docker flag: the container is
-  /// found by its [labelConfigHash] label.
+  /// instead of starting a new one. Not a Docker flag.
   ///
+  /// - The container is named after the hash of its image and options
+  ///   ([labelConfigHash], also set as a label), unless a container name
+  ///   is given. `docker run --name` refuses a name already in use, so the
+  ///   name is an atomic lock: of several runs starting at the same moment
+  ///   (in any process), exactly one starts the container, and the others
+  ///   wait until it runs and attach to it.
+  /// - The container runs detached (`docker run -d`); every runner, the one
+  ///   that started it included, follows its logs.
+  /// - Its runners are shared (`DockerRunner.isShared`): `stop()` only
+  ///   releases the runner, leaving the container running for the others;
+  ///   `stop(force: true)` stops it for all.
+  /// - A reused container keeps the session label of the run that started
+  ///   it (see `DockerCommander.cleanupSession`).
   /// - Only for `run`: `createContainer` ignores it.
-  /// - A reused container belongs to the session that started it, and
-  ///   stopping any of its runners stops it for all of them.
-  /// - Two runs starting at the same moment can both find none, and start
-  ///   two containers.
   final bool? reuse;
+
+  /// The ID of a process (`pid`) on the Docker host machine: when that
+  /// process exits, the container is removed (`docker rm -f`). Not a
+  /// Docker flag.
+  ///
+  /// When the container is started (not when a run attaches to a reused
+  /// one), a detached watcher process is spawned: it checks every second
+  /// whether [stopWhenProcessExits] still exists, then removes the
+  /// container. It doesn't depend on the process that started it, so it
+  /// also works when that process is killed (`kill -9`). On macOS and
+  /// Linux the watcher is a `sh` loop (`kill -0`), on Windows a PowerShell
+  /// loop (`Get-Process`).
+  ///
+  /// A typical use is `pid` (from `dart:io`): a container shared by all
+  /// the test files of a `dart test` run (which runs them in one process),
+  /// removed when the run ends. With [reuse], it's part of the reused
+  /// container's identity: runs from different processes don't share it.
+  ///
+  /// Only for a local host: a remote host refuses it (the `pid` would be of
+  /// another machine).
+  final int? stopWhenProcessExits;
 
   const DockerRunOptions({
     this.ports,
@@ -153,6 +182,7 @@ class DockerRunOptions {
     this.addHosts,
     this.extraArgs,
     this.reuse,
+    this.stopWhenProcessExits,
   });
 
   /// Returns `true` if no option is set.
@@ -208,6 +238,7 @@ class DockerRunOptions {
       addHosts: _mergeMaps(addHosts, other.addHosts),
       extraArgs: _mergeLists(extraArgs, other.extraArgs),
       reuse: other.reuse ?? reuse,
+      stopWhenProcessExits: other.stopWhenProcessExits ?? stopWhenProcessExits,
     );
   }
 
@@ -382,6 +413,8 @@ class DockerRunOptions {
         if (addHosts != null) 'addHosts': addHosts,
         if (extraArgs != null) 'extraArgs': extraArgs,
         if (reuse != null) 'reuse': reuse,
+        if (stopWhenProcessExits != null)
+          'stopWhenProcessExits': stopWhenProcessExits,
       };
 
   /// Parses options from [json] (see [toJson]).
@@ -420,6 +453,7 @@ class DockerRunOptions {
       addHosts: _parseMap(json['addHosts']),
       extraArgs: _parseList(json['extraArgs'], RegExp(r'\s+')),
       reuse: _parseBool(json['reuse']),
+      stopWhenProcessExits: parseInt(json['stopWhenProcessExits']),
     );
   }
 
@@ -442,6 +476,7 @@ class DockerRunOptions {
     'add-hosts': 'addHosts',
     'extra-args': 'extraArgs',
     'reuse': 'reuse',
+    'stop-when-process-exits': 'stopWhenProcessExits',
   };
 
   /// Parses options from console properties (see [consoleProperties]).

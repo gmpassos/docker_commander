@@ -1,3 +1,5 @@
+import 'dart:math' show Random;
+
 import 'package:swiss_knife/swiss_knife.dart';
 import 'package:version/version.dart';
 
@@ -305,6 +307,60 @@ class PostgreSQLContainerConfig
   @override
   PostgreSQLContainer? instantiateDockerContainer(DockerRunner runner) =>
       PostgreSQLContainer(this, runner);
+
+  /// Waits until the server accepts connections (see
+  /// [PostgreSQLContainer.waitReadyForConnections]), for a container just
+  /// started and for one attached to (see [DockerRunOptions.reuse]).
+  @override
+  Future<bool> initializeContainer(PostgreSQLContainer dockerContainer) async {
+    if (!await dockerContainer.waitReadyForConnections()) {
+      throw StateError('PostgreSQL not accepting connections: '
+          '${dockerContainer.name}');
+    }
+    return true;
+  }
+}
+
+/// Random suffixes of temporary script paths (see
+/// [PostgreSQLContainer.runSQLScript]).
+final Random _random = Random();
+
+/// The longest [PostgreSQLContainer.waitReadyForConnections] and
+/// [MySQLContainer.waitReadyForConnections] wait by default.
+const Duration defaultReadyForConnectionsTimeout = Duration(seconds: 60);
+
+/// Calls [check] until it returns `true`, [container] stops running, or
+/// [timeout] passes. Used by the `waitReadyForConnections` of the database
+/// containers.
+Future<bool> _waitUntilReady(DockerContainer container,
+    Future<bool> Function() check, Duration timeout) async {
+  var deadline = DateTime.now().add(timeout);
+  var retry = 0;
+
+  while (true) {
+    if (await check()) return true;
+    if (!container.isRunning || DateTime.now().isAfter(deadline)) return false;
+
+    ++retry;
+    await Future.delayed(Duration(milliseconds: Math.min(500, 50 * retry)));
+  }
+}
+
+/// A database name accepted by the database containers' `createDatabase`,
+/// `dropDatabase`... and `database` parameters: ASCII letters, digits and
+/// `_`, not starting with a digit, at most 63 characters (the PostgreSQL
+/// limit; MySQL's is 64). Names are also quoted as identifiers, but this
+/// rejects anything that would need care in a shell or a log.
+final RegExp databaseNamePattern = RegExp(r'^[A-Za-z_][A-Za-z0-9_]{0,62}$');
+
+/// Returns [name] if it matches [databaseNamePattern], otherwise throws an
+/// [ArgumentError]. Used by the database containers.
+String _checkDatabaseName(String name, [String parameter = 'name']) {
+  if (!databaseNamePattern.hasMatch(name)) {
+    throw ArgumentError.value(name, parameter,
+        'Invalid database name (expected: ${databaseNamePattern.pattern})');
+  }
+  return name;
 }
 
 class PostgreSQLContainer extends DockerContainer {
@@ -312,18 +368,134 @@ class PostgreSQLContainer extends DockerContainer {
 
   PostgreSQLContainer(this.config, DockerRunner runner) : super(runner);
 
+  /// Waits until the server accepts TCP connections, checked with
+  /// `pg_isready` inside the container. Returns `false` after [timeout],
+  /// or if the container stops.
+  ///
+  /// Through TCP (`-h 127.0.0.1`) because the temporary server of the
+  /// first-time setup only listens on a Unix socket: it isn't the server
+  /// that stays.
+  Future<bool> waitReadyForConnections(
+          {Duration timeout = defaultReadyForConnectionsTimeout}) =>
+      _waitUntilReady(this, () async {
+        var exitCode = await execAndWaitExit('pg_isready', [
+          '-q',
+          '-h',
+          '127.0.0.1',
+          '-p',
+          '${config.postgresPort ?? 5432}',
+          '-U',
+          config.pgUser,
+          '-d',
+          config.pgDatabase,
+        ]);
+        return exitCode == 0;
+      }, timeout);
+
+  /// Creates the database [name] (see [databaseNamePattern]).
+  ///
+  /// With a [template], the new database is a copy of it (schema and
+  /// data): much faster than creating the same schema again. PostgreSQL
+  /// refuses to copy a template with other open connections.
+  ///
+  /// Returns `true` if created.
+  Future<bool> createDatabase(String name, {String? template}) async {
+    var sql = 'CREATE DATABASE ${_quoteName(name)}';
+    if (template != null) {
+      sql += ' TEMPLATE ${_quoteName(template, 'template')}';
+    }
+    return await _psqlExec(sql) != null;
+  }
+
+  /// Drops the database [name], if it exists. With [force], first closes
+  /// its open connections (`WITH (FORCE)`, PostgreSQL 13+); without it,
+  /// PostgreSQL refuses to drop a database with open connections.
+  ///
+  /// The database of the [config] can't be dropped: commands run
+  /// connected to it.
+  ///
+  /// Returns `true` if dropped (or didn't exist).
+  Future<bool> dropDatabase(String name, {bool force = false}) async {
+    var sql = 'DROP DATABASE IF EXISTS ${_quoteName(name)}';
+    if (force) sql += ' WITH (FORCE)';
+    return await _psqlExec(sql) != null;
+  }
+
+  /// Lists the databases, except templates. Returns `null` on error.
+  Future<List<String>?> listDatabases() async {
+    var output = await _psqlExec(
+        'SELECT datname FROM pg_database WHERE NOT datistemplate '
+        'ORDER BY datname');
+    return output?.split('\n').where((l) => l.isNotEmpty).toList();
+  }
+
+  /// Returns `true` if the database [name] exists (including a template).
+  Future<bool> databaseExists(String name) async {
+    // Safe in a literal: a valid name has no quotes.
+    var output = await _psqlExec('SELECT 1 FROM pg_database '
+        "WHERE datname = '${_checkDatabaseName(name)}'");
+    return output?.trim() == '1';
+  }
+
+  /// Quotes [name] as an identifier, after checking it with
+  /// [_checkDatabaseName].
+  static String _quoteName(String name, [String parameter = 'name']) =>
+      '"${_checkDatabaseName(name, parameter).replaceAll('"', '""')}"';
+
+  /// Runs one [sql] command with `psql -c`, passed as an argument (no
+  /// shell), in [database] (default: the [config] database). Returns the
+  /// unaligned, tuples-only output (one row per line), or `null` on error.
+  /// Used by the database management methods.
+  Future<String?> _psqlExec(String sql, {String? database}) async {
+    var process = await exec('env', [
+      'PGPASSWORD=${config.pgPassword}',
+      'psql',
+      '-X',
+      '-q',
+      '-A',
+      '-t',
+      '-v',
+      'ON_ERROR_STOP=1',
+      '-U',
+      config.pgUser,
+      '-d',
+      database != null
+          ? _checkDatabaseName(database, 'database')
+          : config.pgDatabase,
+      '-c',
+      sql,
+    ]);
+    if (process == null) return null;
+
+    var stdout = await process.waitStdout(desiredExitCode: 0);
+    return stdout?.asString;
+  }
+
   /// Runs a SQL. Note that [sqlInline] should be a inline [String], without line-breaks (`\n`).
   ///
+  /// Runs in [database] (see [databaseNamePattern]), or the [config]
+  /// database by default.
+  ///
   /// Calls [psqlCMD].
-  Future<String?> runSQL(String sqlInline) => _psqlSQL(sqlInline);
+  Future<String?> runSQL(String sqlInline, {String? database}) =>
+      _psqlSQL(sqlInline, database);
 
   /// Runs a SQL script of any size, with line-breaks and quotes.
   ///
   /// Copies [sql] into the container and runs it with `psql -f`, stopping
   /// at the first error. Returns the `psql` output, or `null` on error.
-  Future<String?> runSQLScript(String sql) async {
-    var path =
-        '/tmp/docker_commander-${DateTime.now().microsecondsSinceEpoch}.sql';
+  ///
+  /// Runs in [database] (see [databaseNamePattern]), or the [config]
+  /// database by default.
+  Future<String?> runSQLScript(String sql, {String? database}) async {
+    var db = database != null
+        ? _checkDatabaseName(database, 'database')
+        : config.pgDatabase;
+
+    // Random too: runs in other processes (sharing this container) can
+    // pick the same microsecond.
+    var path = '/tmp/docker_commander-${DateTime.now().microsecondsSinceEpoch}'
+        '-${_random.nextInt(1 << 30)}.sql';
 
     if (!await _putScript(path, sql)) return null;
 
@@ -336,7 +508,7 @@ class PostgreSQLContainer extends DockerContainer {
         '-U',
         config.pgUser,
         '-d',
-        config.pgDatabase,
+        db,
         '-f',
         path,
       ]);
@@ -382,17 +554,26 @@ class PostgreSQLContainer extends DockerContainer {
     return true;
   }
 
-  Future<String?> _psqlSQL(String sql) {
+  Future<String?> _psqlSQL(String sql, String? database) {
     sql = _normalizeSQL(sql);
-    return psqlCMD(sql);
+    return psqlCMD(sql, database: database);
   }
 
   /// Runs a psql command. Note that [cmdInline] should be a inline [String], without line-breaks (`\n`).
   ///
+  /// Runs in [database] (see [databaseNamePattern]), or the [config]
+  /// database by default.
+  ///
   /// Calls [execShell] executing `psql` inside the container.
-  Future<String?> psqlCMD(String cmdInline) => _psqlCMD(cmdInline);
+  Future<String?> psqlCMD(String cmdInline, {String? database}) =>
+      _psqlCMD(cmdInline, database);
 
-  Future<String?> _psqlCMD(String cmd) async {
+  Future<String?> _psqlCMD(String cmd, String? database) async {
+    // Checked: it goes into a shell script.
+    var db = database != null
+        ? _checkDatabaseName(database, 'database')
+        : config.pgDatabase;
+
     cmd = cmd.replaceAll(r'`', r'\`');
 
     var cmdQuoted = !cmd.contains('"') ? '"$cmd"' : "'$cmd'";
@@ -408,7 +589,7 @@ class PostgreSQLContainer extends DockerContainer {
 
     var script = '''#!/bin/bash
 export PGPASSWORD="${config.pgPassword}";
-psql -U ${config.pgUser} -d ${config.pgDatabase} -c $cmdQuoted
+psql -U ${config.pgUser} -d $db -c $cmdQuoted
 ''';
 
     var process = await execShell(script);
@@ -582,8 +763,18 @@ class MySQLContainerConfig extends DockerContainerConfig<MySQLContainer> {
   MySQLContainer? instantiateDockerContainer(DockerRunner runner) =>
       MySQLContainer(this, runner);
 
+  /// Waits until the server accepts connections (see
+  /// [MySQLContainer.waitReadyForConnections]), for a container just
+  /// started and for one attached to (see [DockerRunOptions.reuse]), then
+  /// grants [dbUser] all privileges (also on databases created later with
+  /// [MySQLContainer.createDatabase]).
   @override
   Future<bool> initializeContainer(MySQLContainer dockerContainer) async {
+    if (!await dockerContainer.waitReadyForConnections()) {
+      throw StateError('MySQL not accepting connections: '
+          '${dockerContainer.name}');
+    }
+
     var cmd =
         " GRANT ALL PRIVILEGES ON `$dbName`.* TO '$dbUser'@'%' WITH GRANT OPTION ;"
         " GRANT ALL ON *.* TO '$dbUser'@'%' WITH GRANT OPTION ;"
@@ -600,22 +791,148 @@ class MySQLContainer extends DockerContainer {
 
   MySQLContainer(this.config, DockerRunner runner) : super(runner);
 
+  /// The databases of the server itself, left out by [listDatabases].
+  static const Set<String> systemDatabases = {
+    'information_schema',
+    'mysql',
+    'performance_schema',
+    'sys',
+  };
+
+  /// Waits until the server accepts TCP connections, checked with
+  /// `mysqladmin ping` inside the container. Returns `false` after
+  /// [timeout], or if the container stops.
+  ///
+  /// Through TCP (`-h 127.0.0.1`) because the temporary server of the
+  /// first-time setup runs with `--skip-networking`: it isn't the server
+  /// that stays.
+  Future<bool> waitReadyForConnections(
+          {Duration timeout = defaultReadyForConnectionsTimeout}) =>
+      _waitUntilReady(this, () async {
+        var exitCode = await execAndWaitExit('env', [
+          'MYSQL_PWD=${config.dbPassword}',
+          'mysqladmin',
+          'ping',
+          '--silent',
+          '-h',
+          '127.0.0.1',
+          '-uroot',
+        ]);
+        return exitCode == 0;
+      }, timeout);
+
+  /// Creates the database [name] (see [databaseNamePattern]).
+  ///
+  /// MySQL has no template databases: a [template] throws an
+  /// [UnsupportedError].
+  ///
+  /// Returns `true` if created.
+  Future<bool> createDatabase(String name, {String? template}) async {
+    if (template != null) {
+      throw UnsupportedError('MySQL has no template databases');
+    }
+    return await _mysqlExec('CREATE DATABASE ${_quoteName(name)}') != null;
+  }
+
+  /// Drops the database [name], if it exists. With [force], first kills
+  /// the connections using it (MySQL would wait for any of them holding a
+  /// lock on its tables).
+  ///
+  /// Returns `true` if dropped (or didn't exist).
+  Future<bool> dropDatabase(String name, {bool force = false}) async {
+    var quotedName = _quoteName(name);
+
+    if (force) {
+      // Safe in a literal: a valid name has no quotes.
+      var ids =
+          await _mysqlExec('SELECT id FROM information_schema.processlist '
+              "WHERE db = '$name' AND id <> CONNECTION_ID()");
+
+      for (var id in ids?.split('\n') ?? const <String>[]) {
+        var connectionId = int.tryParse(id.trim());
+        // Ignores errors: the connection may have closed meanwhile.
+        if (connectionId != null) await _mysqlExec('KILL $connectionId');
+      }
+    }
+
+    return await _mysqlExec('DROP DATABASE IF EXISTS $quotedName') != null;
+  }
+
+  /// Lists the databases, except the [systemDatabases]. Returns `null` on
+  /// error.
+  Future<List<String>?> listDatabases() async {
+    var output = await _mysqlExec('SHOW DATABASES');
+    return output
+        ?.split('\n')
+        .map((l) => l.trim())
+        .where((l) => l.isNotEmpty && !systemDatabases.contains(l))
+        .toList();
+  }
+
+  /// Returns `true` if the database [name] exists.
+  Future<bool> databaseExists(String name) async {
+    // Safe in a literal: a valid name has no quotes.
+    var output = await _mysqlExec('SELECT 1 FROM information_schema.SCHEMATA '
+        "WHERE SCHEMA_NAME = '${_checkDatabaseName(name)}'");
+    return output?.trim() == '1';
+  }
+
+  /// Quotes [name] as an identifier, after checking it with
+  /// [_checkDatabaseName].
+  static String _quoteName(String name) =>
+      '`${_checkDatabaseName(name).replaceAll('`', '``')}`';
+
+  /// Runs [sql] as `root` with `mysql -e`, passed as an argument (no
+  /// shell), in [database] (default: none). Returns the output without
+  /// column names, one row per line, or `null` on error.
+  /// Used by the database management methods.
+  Future<String?> _mysqlExec(String sql, {String? database}) async {
+    var process = await exec('env', [
+      // Not in the arguments, where `mysql` warns about it:
+      'MYSQL_PWD=${config.dbPassword}',
+      'mysql',
+      '-uroot',
+      '--batch',
+      '--skip-column-names',
+      if (database != null) ...['-D', _checkDatabaseName(database, 'database')],
+      '-e',
+      sql,
+    ]);
+    if (process == null) return null;
+
+    var stdout = await process.waitStdout(desiredExitCode: 0);
+    return stdout?.asString;
+  }
+
   /// Runs a SQL. Note that [sqlInline] should be a inline [String], without line-breaks (`\n`).
   ///
+  /// Runs in [database] (see [databaseNamePattern]), or the [config]
+  /// database by default.
+  ///
   /// Calls [mysqlCMD].
-  Future<String?> runSQL(String sqlInline) => _mysqlSQL(sqlInline);
+  Future<String?> runSQL(String sqlInline, {String? database}) =>
+      _mysqlSQL(sqlInline, database);
 
-  Future<String?> _mysqlSQL(String sql) {
+  Future<String?> _mysqlSQL(String sql, String? database) {
     sql = _normalizeSQL(sql);
-    return mysqlCMD(sql);
+    return mysqlCMD(sql, database: database);
   }
 
   /// Runs a mysql command. Note that [cmdInline] should be a inline [String], without line-breaks (`\n`).
   ///
+  /// Runs in [database] (see [databaseNamePattern]), or the [config]
+  /// database by default.
+  ///
   /// Calls [execShell] executing `mysql` client inside the container.
-  Future<String?> mysqlCMD(String cmdInline) => _mysqlCMD(cmdInline);
+  Future<String?> mysqlCMD(String cmdInline, {String? database}) =>
+      _mysqlCMD(cmdInline, database);
 
-  Future<String?> _mysqlCMD(String cmd) async {
+  Future<String?> _mysqlCMD(String cmd, String? database) async {
+    // Checked: it goes into a shell script.
+    var db = database != null
+        ? _checkDatabaseName(database, 'database')
+        : config.dbName;
+
     cmd = cmd.replaceAll(r'`', r'\`');
 
     var cmdQuoted = !cmd.contains('"') ? '"$cmd"' : "'$cmd'";
@@ -630,7 +947,7 @@ class MySQLContainer extends DockerContainer {
     }
 
     var script = '''#!/bin/bash
-/usr/bin/mysql -D ${config.dbName} --password=${config.dbPassword} -e $cmdQuoted
+/usr/bin/mysql -D $db --password=${config.dbPassword} -e $cmdQuoted
 ''';
 
     var process = await execShell(script);

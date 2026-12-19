@@ -371,29 +371,18 @@ class DockerHostLocal extends DockerHost {
     );
 
     if (runOptions.reuse ?? false) {
-      // Computed before the session label, so other sessions match it:
-      var configHash = computeConfigHash(
-          image, version, containerName, imageArgs, runOptions);
-
-      runOptions = runOptions.merge(DockerRunOptions(
-          labels: {DockerRunOptions.labelConfigHash: configHash}));
-
-      var running = await DockerCMD.listContainersByLabel(
-          this, {DockerRunOptions.labelConfigHash: configHash},
-          all: false);
-
-      if (running != null && running.isNotEmpty) {
-        return _attachRunner(
-            instanceID,
-            running.first,
-            DockerHost.resolveImage(image, version),
-            runOptions,
-            outputAsLines,
-            outputLimit,
-            stdoutReadyFunction,
-            stderrReadyFunction,
-            outputReadyType);
-      }
+      return _runShared(
+          instanceID,
+          image,
+          version,
+          imageArgs,
+          containerName,
+          runOptions,
+          outputAsLines,
+          outputLimit,
+          stdoutReadyFunction,
+          stderrReadyFunction,
+          outputReadyType);
     }
 
     runOptions = defaultRunOptions.merge(runOptions);
@@ -420,6 +409,12 @@ class DockerHostLocal extends DockerHost {
     _log.info('run[CMD]>\t$dockerBinaryPath ${cmdArgs.join(' ')}');
 
     var process = await Process.start(dockerBinaryPath!, cmdArgs);
+
+    var stopWhenProcessExits = runOptions.stopWhenProcessExits;
+    if (stopWhenProcessExits != null) {
+      await spawnContainerReaper(dockerBinaryPath!, stopWhenProcessExits,
+          containerInfos.containerName);
+    }
 
     var containerNetwork = containerInfos.containerNetwork;
 
@@ -458,8 +453,233 @@ class DockerHostLocal extends DockerHost {
     return runner;
   }
 
+  /// The longest a run with [DockerRunOptions.reuse] waits for the
+  /// container with its name to be running: started by another run at the
+  /// same moment, or an old one with that name being removed.
+  static Duration sharedContainerWaitTimeout = Duration(minutes: 3);
+
+  /// The name of a container run with [DockerRunOptions.reuse] and no
+  /// explicit name: derived from its [configHash] (see [computeConfigHash]),
+  /// so every run with the same image and options competes for the same
+  /// name, which `docker run --name` grants to only one of them.
+  static String sharedContainerName(String configHash) =>
+      'docker_commander-shared-$configHash';
+
+  /// Runs a container with [DockerRunOptions.reuse] (see its
+  /// documentation): starts it detached under a name that acts as a lock,
+  /// or, if a run already took the name, waits until that container is
+  /// running and attaches to it. Called by [run].
+  Future<DockerRunner> _runShared(
+      int instanceID,
+      String image,
+      String? version,
+      List<String>? imageArgs,
+      String? containerName,
+      DockerRunOptions runOptions,
+      bool outputAsLines,
+      int? outputLimit,
+      OutputReadyFunction stdoutReadyFunction,
+      OutputReadyFunction stderrReadyFunction,
+      OutputReadyType outputReadyType) async {
+    // Computed before the session label, so other sessions match it:
+    var configHash =
+        computeConfigHash(image, version, containerName, imageArgs, runOptions);
+
+    var name = isNotEmptyString(containerName, trim: true)
+        ? containerName!.trim()
+        : sharedContainerName(configHash);
+
+    runOptions = defaultRunOptions.merge(runOptions).merge(DockerRunOptions(
+        labels: {DockerRunOptions.labelConfigHash: configHash}));
+
+    var imageResolved = DockerHost.resolveImage(image, version);
+
+    Future<DockerRunner> attach({required bool isReused}) => _attachRunner(
+        instanceID,
+        name,
+        imageResolved,
+        runOptions,
+        outputAsLines,
+        outputLimit,
+        stdoutReadyFunction,
+        stderrReadyFunction,
+        outputReadyType,
+        isReused: isReused);
+
+    var deadline = DateTime.now().add(sharedContainerWaitTimeout);
+    var retry = 0;
+
+    while (true) {
+      var state = await _inspectSharedContainer(name);
+
+      if (state == null) {
+        var started = await _startSharedContainer(
+            image, version, imageArgs, name, runOptions);
+
+        if (started) {
+          var stopWhenProcessExits = runOptions.stopWhenProcessExits;
+          if (stopWhenProcessExits != null) {
+            await spawnContainerReaper(
+                dockerBinaryPath!, stopWhenProcessExits, name);
+          }
+          return attach(isReused: false);
+        }
+        // Another run took the name first: inspect it again below.
+      } else {
+        var (status, hash) = state;
+
+        // A container with that name, but another configuration (only
+        // possible with an explicit name): never attach to it or remove it.
+        if (hash != configHash) {
+          throw StateError('Container name `$name` is in use by a container '
+              'with another configuration (config hash: `$hash`, '
+              'expected: `$configHash`)');
+        }
+
+        if (status == 'running') {
+          return attach(isReused: true);
+        } else if (status == 'exited' || status == 'dead') {
+          // Stopped but not removed (no `--rm`, or not yet): remove it to
+          // free the name. Several runs may try it; only one succeeds.
+          await DockerCMD.removeContainer(this, name);
+        }
+        // `created` (another run is starting it), `restarting`, `removing`
+        // or `paused`: wait.
+      }
+
+      if (DateTime.now().isAfter(deadline)) {
+        throw TimeoutException(
+            'Shared container `$name` not running after waiting '
+            '${sharedContainerWaitTimeout.inSeconds}s (state: ${state?.$1})',
+            sharedContainerWaitTimeout);
+      }
+
+      ++retry;
+      await Future.delayed(Duration(milliseconds: Math.min(1000, 50 * retry)));
+    }
+  }
+
+  /// Returns the status (`running`, `created`, `exited`...) and the
+  /// [DockerRunOptions.labelConfigHash] label of the container [name],
+  /// or `null` if there's no container with that name.
+  /// Used by [_runShared].
+  Future<(String, String)?> _inspectSharedContainer(String name) async {
+    var result = await Process.run(dockerBinaryPath!, [
+      'container',
+      'inspect',
+      '--format',
+      '{{.State.Status}} '
+          '{{index .Config.Labels "${DockerRunOptions.labelConfigHash}"}}',
+      name,
+    ]);
+    if (result.exitCode != 0) return null;
+
+    var parts = '${result.stdout}'.trim().split(' ');
+    return (parts.first, parts.length > 1 ? parts[1] : '');
+  }
+
+  /// Starts the shared container [name] detached (`docker run -d`).
+  /// Returns `false` if the name is already in use (another run took it
+  /// first). Throws a [StateError] for any other failure.
+  /// Used by [_runShared].
+  Future<bool> _startSharedContainer(String image, String? version,
+      List<String>? imageArgs, String name, DockerRunOptions runOptions) async {
+    var containerInfos =
+        buildContainerArgsWithOptions('run', image, version, name, runOptions);
+
+    var cmdArgs = containerInfos.args!;
+    // Detached: the container doesn't depend on a `docker run` process
+    // of the run that started it (whose signals Docker would forward to
+    // the container). Every runner follows its logs instead.
+    cmdArgs.insert(1, '-d');
+
+    if (imageArgs != null) {
+      cmdArgs.addAll(imageArgs);
+    }
+
+    _log.info('run[CMD]>\t$dockerBinaryPath ${cmdArgs.join(' ')}');
+
+    var result = await Process.run(dockerBinaryPath!, cmdArgs);
+    if (result.exitCode == 0) return true;
+
+    // Lost the race for the name. Docker reserves the name before the
+    // container can be inspected, so the error is the reliable sign:
+    // `Conflict. The container name "/x" is already in use by container...`
+    var stderr = '${result.stderr}';
+    if (stderr.contains('is already in use') ||
+        await _inspectSharedContainer(name) != null) {
+      return false;
+    }
+
+    throw StateError('Error running shared container `$name` '
+        '(exit code: ${result.exitCode}): ${stderr.trim()}');
+  }
+
+  /// Spawns a detached process that waits until the process [pid] (on
+  /// this machine) no longer exists, then removes the container
+  /// [containerName] (`docker rm -f`). See
+  /// [DockerRunOptions.stopWhenProcessExits].
+  ///
+  /// The watcher runs in its own session (`ProcessStartMode.detached`), so
+  /// it outlives the calling process, even when that one is killed. It
+  /// checks every second; the operating system could give a new process
+  /// the same [pid] within that second, which isn't a practical concern.
+  ///
+  /// Returns `false` (and logs a warning) if the watcher can't be started.
+  static Future<bool> spawnContainerReaper(
+      String dockerBinaryPath, int pid, String containerName) async {
+    late final String executable;
+    late final List<String> args;
+
+    if (Platform.isWindows) {
+      // Single-quoted PowerShell strings: a `'` is escaped as `''`.
+      String quote(String s) => "'${s.replaceAll("'", "''")}'";
+
+      executable = 'powershell';
+      args = [
+        '-NoProfile',
+        '-NonInteractive',
+        '-Command',
+        '\$p = $pid; '
+            'while (Get-Process -Id \$p -ErrorAction SilentlyContinue) '
+            '{ Start-Sleep -Seconds 1 }; '
+            '& ${quote(dockerBinaryPath)} rm -f ${quote(containerName)} '
+            '*> \$null',
+      ];
+    } else {
+      // The values are passed as positional parameters (`$1`...), so they
+      // need no quoting inside the script. `kill -0` only checks that the
+      // process exists.
+      executable = '/bin/sh';
+      args = [
+        '-c',
+        r'while kill -0 "$1" 2>/dev/null; do sleep 1; done; '
+            r'"$2" rm -f "$3" >/dev/null 2>&1',
+        'docker_commander-reaper',
+        '$pid',
+        dockerBinaryPath,
+        containerName,
+      ];
+    }
+
+    try {
+      await Process.start(executable, args, mode: ProcessStartMode.detached);
+      _log.info('Container `$containerName` will be removed when process '
+          '$pid exits');
+      return true;
+    } catch (e, s) {
+      _log.warning(
+          "Can't start the watcher that removes container `$containerName` "
+          'when process $pid exits',
+          e,
+          s);
+      return false;
+    }
+  }
+
   /// Attaches a runner to the running container [containerName]
   /// (see [DockerRunOptions.reuse]), following its logs.
+  /// - [isReused]: `false` for the run that started the container.
   Future<DockerRunner> _attachRunner(
       int instanceID,
       String containerName,
@@ -469,13 +689,16 @@ class DockerHostLocal extends DockerHost {
       int? outputLimit,
       OutputReadyFunction stdoutReadyFunction,
       OutputReadyFunction stderrReadyFunction,
-      OutputReadyType outputReadyType) async {
+      OutputReadyType outputReadyType,
+      {required bool isReused}) async {
     // The logs replay from the start, so the ready functions see the
     // container's startup output again:
     var cmdArgs = ['logs', '--follow', containerName];
-    _log.info('reuse[CMD]>\t$dockerBinaryPath ${cmdArgs.join(' ')}');
+    _log.info('attach[CMD]>\t$dockerBinaryPath ${cmdArgs.join(' ')}');
 
     var process = await Process.start(dockerBinaryPath!, cmdArgs);
+
+    var containerNetwork = runOptions.networkName;
 
     var runner = DockerRunnerLocal(
         this,
@@ -485,32 +708,55 @@ class DockerHostLocal extends DockerHost {
         process,
         null,
         runOptions.normalizedPorts,
-        runOptions.networkName,
+        containerNetwork,
         runOptions.hostName,
         outputAsLines,
         outputLimit,
         stdoutReadyFunction,
         stderrReadyFunction,
         outputReadyType,
-        isReused: true);
+        isReused: isReused,
+        isShared: true);
 
     _runners[instanceID] = runner;
     _processes[instanceID] = runner;
 
-    var ok = await _initializeAndWaitReady(runner);
+    var ok = await _initializeAndWaitReady(runner, () async {
+      // Only the run that started it configures the network, as [run] does:
+      if (!isReused && containerNetwork != null) {
+        await _configureContainerNetwork(containerNetwork, runner);
+      }
+    });
 
     if (ok) {
       await runner.resolvePorts();
-      _log.info('Runner[reused]: $runner');
+      _log.info('Runner[${isReused ? 'reused' : 'shared'}]: $runner');
     }
 
     return runner;
   }
 
+  /// Releases the shared [runner] (see [DockerRunner.release]): stops
+  /// following its logs, and forgets it, so [getRunnerByName] and [exec]
+  /// use another runner of the same container, or the Docker daemon.
+  /// A runner that isn't shared isn't released: its process is the
+  /// `docker run` of the container, and killing it would stop the
+  /// container (Docker forwards the signal).
+  Future<bool> _releaseRunner(DockerRunnerLocal runner) async {
+    if (!runner.isShared) return false;
+
+    _runners.remove(runner.instanceID);
+    runner.process.kill();
+
+    _log.info('Runner released: $runner');
+    return true;
+  }
+
   /// A hash of what defines a reusable container: [image], [version],
-  /// [containerName], [imageArgs] and [options], except the
-  /// [DockerRunOptions.labelSession] label, so any session (including
-  /// remote clients) finds the same container.
+  /// [containerName], [imageArgs] and [options] (including
+  /// [DockerRunOptions.stopWhenProcessExits], which isn't a Docker
+  /// argument), except the [DockerRunOptions.labelSession] label, so any
+  /// session (including remote clients) finds the same container.
   /// See [DockerRunOptions.reuse].
   static String computeConfigHash(
       String image,
@@ -532,6 +778,10 @@ class DockerHostLocal extends DockerHost {
       ...?imageArgs,
       '--',
       ...options.toArgs(),
+      // Not a Docker argument, but a container removed when another
+      // process exits is another container:
+      if (options.stopWhenProcessExits != null)
+        'stopWhenProcessExits=${options.stopWhenProcessExits}',
     ].join('\u0000');
 
     // Two FNV-1a 32-bit hashes with different seeds: 64 bits.
@@ -763,8 +1013,12 @@ class DockerHostLocal extends DockerHost {
   DockerRunnerLocal? getRunnerByInstanceID(int? instanceID) =>
       _runners[instanceID!];
 
+  /// Several runners can follow the same shared container
+  /// (see [DockerRunOptions.reuse]): prefers one still running.
   @override
   DockerRunner? getRunnerByName(String name) =>
+      _runners.values
+          .firstWhereOrNull((r) => r.containerName == name && r.isRunning) ??
       _runners.values.firstWhereOrNull((r) => r.containerName == name);
 
   @override
@@ -948,6 +1202,9 @@ class DockerRunnerLocal extends DockerProcessLocal implements DockerRunner {
   @override
   final bool isReused;
 
+  @override
+  final bool isShared;
+
   DockerRunnerLocal(
       DockerHostLocal dockerHost,
       int instanceID,
@@ -963,7 +1220,8 @@ class DockerRunnerLocal extends DockerProcessLocal implements DockerRunner {
       OutputReadyFunction stdoutReadyFunction,
       OutputReadyFunction stderrReadyFunction,
       OutputReadyType outputReadyType,
-      {this.isReused = false})
+      {this.isReused = false,
+      this.isShared = false})
       : super(
             dockerHost,
             instanceID,
@@ -1010,12 +1268,17 @@ class DockerRunnerLocal extends DockerProcessLocal implements DockerRunner {
   }
 
   @override
-  Future<bool> stop({Duration? timeout}) =>
-      dockerHost.stopByInstanceID(instanceID, timeout: timeout);
+  Future<bool> stop({Duration? timeout, bool force = false}) {
+    if (isShared && !force) return release();
+    return dockerHost.stopByInstanceID(instanceID, timeout: timeout);
+  }
+
+  @override
+  Future<bool> release() => dockerHost._releaseRunner(this);
 
   @override
   String toString() {
-    return 'DockerRunnerLocal{id: $id, image: $image, containerName: $containerName, ports: $ports${isReused ? ', reused' : ''}}';
+    return 'DockerRunnerLocal{id: $id, image: $image, containerName: $containerName, ports: $ports${isReused ? ', reused' : ''}${isShared ? ', shared' : ''}}';
   }
 }
 

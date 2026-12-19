@@ -204,6 +204,16 @@ class DockerHostRemote extends DockerHost {
     OutputReadyFunction? stderrReadyFunction,
     OutputReadyType? outputReadyType,
   }) async {
+    // The `pid` would be of this machine, but the watcher would run on the
+    // server's:
+    if (options?.stopWhenProcessExits != null) {
+      throw ArgumentError.value(
+          options!.stopWhenProcessExits,
+          'stopWhenProcessExits',
+          'Not supported by a remote host: the process must be on the '
+              'Docker host machine');
+    }
+
     ports = DockerHost.normalizeMappedPorts(ports);
 
     var imageArgsEncoded = (imageArgs != null && imageArgs.isNotEmpty)
@@ -268,7 +278,8 @@ class DockerHostRemote extends DockerHost {
         stderrReadyFunction,
         outputReadyType,
         id,
-        isReused: isReused);
+        isReused: isReused,
+        isShared: options?.reuse ?? false);
 
     _runners[instanceID] = runner;
 
@@ -583,6 +594,9 @@ class DockerRunnerRemote extends DockerProcessRemote implements DockerRunner {
   @override
   final bool isReused;
 
+  @override
+  final bool isShared;
+
   DockerRunnerRemote(
       DockerHostRemote dockerHostRemote,
       int instanceID,
@@ -595,7 +609,8 @@ class DockerRunnerRemote extends DockerProcessRemote implements DockerRunner {
       OutputReadyFunction stderrReadyFunction,
       OutputReadyType outputReadyType,
       this.id,
-      {this.isReused = false})
+      {this.isReused = false,
+      this.isShared = false})
       : super(
             dockerHostRemote,
             instanceID,
@@ -610,12 +625,19 @@ class DockerRunnerRemote extends DockerProcessRemote implements DockerRunner {
   List<String> get ports => List.unmodifiable(_ports ?? []);
 
   @override
-  Future<bool> stop({Duration? timeout}) =>
-      dockerHost.stopByInstanceID(instanceID, timeout: timeout);
+  Future<bool> stop({Duration? timeout, bool force = false}) {
+    if (isShared && !force) return release();
+    return dockerHost.stopByInstanceID(instanceID, timeout: timeout);
+  }
+
+  /// Releasing through a remote host only drops this client's handle: the
+  /// server keeps following the container's logs until it stops.
+  @override
+  Future<bool> release() async => isShared;
 
   @override
   String toString() {
-    return 'DockerRunnerRemote{id: $id, image: $image, containerName: $containerName, ports: $ports${isReused ? ', reused' : ''}}';
+    return 'DockerRunnerRemote{id: $id, image: $image, containerName: $containerName, ports: $ports${isReused ? ', reused' : ''}${isShared ? ', shared' : ''}}';
   }
 }
 

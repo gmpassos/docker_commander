@@ -459,6 +459,74 @@ void main() {
       expect(h1, isNot(equals(h3)));
       expect(h1, isNot(equals(h4)));
     });
+
+    test('computeConfigHash: stopWhenProcessExits', () {
+      hash(int? pid) => DockerHostLocal.computeConfigHash('postgres', null,
+          null, null, DockerRunOptions(stopWhenProcessExits: pid));
+
+      expect(hash(100), equals(hash(100)));
+      expect(hash(100), isNot(equals(hash(101))));
+      expect(hash(100), isNot(equals(hash(null))));
+    });
+
+    test('sharedContainerName', () {
+      expect(DockerHostLocal.sharedContainerName('0123456789abcdef'),
+          equals('docker_commander-shared-0123456789abcdef'));
+    });
+  });
+
+  group('stopWhenProcessExits', () {
+    test('JSON, merge, properties; not a Docker argument', () {
+      var options = DockerRunOptions(stopWhenProcessExits: 1234);
+
+      expect(options.toArgs(), isEmpty);
+      expect(options.toJson(), equals({'stopWhenProcessExits': 1234}));
+      expect(
+          DockerRunOptions.fromJson({'stopWhenProcessExits': '1234'})
+              .stopWhenProcessExits,
+          equals(1234));
+      expect(
+          DockerRunOptions.fromProperties({'stop-when-process-exits': '1234'})
+              .stopWhenProcessExits,
+          equals(1234));
+
+      expect(
+          DockerRunOptions(reuse: true)
+              .merge(options)
+              .merge(DockerRunOptions(user: 'x'))
+              .stopWhenProcessExits,
+          equals(1234));
+    });
+
+    test('a remote host refuses it', () async {
+      var dockerCommander = DockerCommander(DockerHostRemote('localhost', 1));
+
+      await expectLater(
+          dockerCommander.dockerHost.run('alpine',
+              options: DockerRunOptions(stopWhenProcessExits: 1234)),
+          throwsArgumentError);
+    });
+  });
+
+  group('database names', () {
+    test('databaseNamePattern', () {
+      for (var name in ['db', '_db', 'db_1', 'A' * 63]) {
+        expect(databaseNamePattern.hasMatch(name), isTrue, reason: name);
+      }
+      for (var name in [
+        '',
+        '1db',
+        'db-1',
+        'db 1',
+        'db"x',
+        'db`x',
+        "db'x",
+        'db;drop',
+        'A' * 64,
+      ]) {
+        expect(databaseNamePattern.hasMatch(name), isFalse, reason: name);
+      }
+    });
   });
 
   group('DockerContainer', () {
@@ -626,4 +694,7 @@ class _FakeRunner extends DockerRunner {
   @override
   Future<int?> waitExit({int? desiredExitCode, Duration? timeout}) async =>
       null;
+
+  @override
+  Future<bool> release() async => false;
 }

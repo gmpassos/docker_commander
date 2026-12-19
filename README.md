@@ -473,6 +473,30 @@ await postgres.runSQLScript(schemaSQL);
 `MySQLContainerConfig` has the same `ephemeral`, `settings` and
 `extraEnvironment` parameters.
 
+### Multiple databases
+
+One server, a database per test (or per test file):
+
+```dart
+await postgres.createDatabase('test_a');
+await postgres.runSQLScript(schemaSQL, database: 'test_a');
+
+// A copy of `test_a` (schema and data), much faster than the schema again:
+await postgres.createDatabase('test_b', template: 'test_a');
+
+await postgres.listDatabases();          // [postgres, test_a, test_b]
+await postgres.databaseExists('test_b'); // true
+
+// Closes its open connections first:
+await postgres.dropDatabase('test_b', force: true);
+```
+
+`MySQLContainer` has the same methods (no `template`: MySQL has none).
+Database names are letters, digits and `_` (`databaseNamePattern`).
+
+`PostgreSQLContainer` and `MySQLContainer` wait until the server accepts
+connections (`pg_isready`, `mysqladmin ping`) before `run` returns.
+
 [postgresql]:https://www.postgresql.org/
 
 -------------------------------------------------------------------------------
@@ -509,7 +533,29 @@ Also: `shmSize`, `cpus`, `ulimits`, `user`, `workdir`, `entrypoint`, `init`,
   the ones left behind by an interrupted test run.
 - **Reuse:** with `reuse: true`, a run attaches to a running container started
   with the same image and options instead of starting a new one
-  (`container.isReused`).
+  (`container.isReused`). The container is named after its options, so of
+  runs starting at the same moment (in any process) exactly one starts it.
+  Its runners are shared: `stop()` releases a runner and leaves the container
+  running for the others; `stop(force: true)` stops it.
+- **Removed when a process exits:** `stopWhenProcessExits: pid` removes the
+  container when that process exits, even if it's killed (a detached watcher,
+  on the local host only). With `reuse`, a `dart test` run (one process for
+  all its test files) shares one container, removed when the run ends:
+
+  ```dart
+  import 'dart:io' show pid;
+
+  var postgres = await PostgreSQLContainerConfig(
+    hostPort: 0,
+    ephemeral: true,
+    options: DockerRunOptions(reuse: true, stopWhenProcessExits: pid),
+  ).run(dockerCommander);
+
+  await postgres.createDatabase(myTestFileDatabase);
+  // ... the tests ...
+  await postgres.dropDatabase(myTestFileDatabase, force: true);
+  await postgres.stop(); // Released: still running for the other files.
+  ```
 - **Images:** `dockerCommander.ensureImage('postgres', version: '16')` pulls the
   image only if it isn't available yet.
 
