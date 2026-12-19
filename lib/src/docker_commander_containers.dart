@@ -308,6 +308,32 @@ class PostgreSQLContainerConfig
   PostgreSQLContainer? instantiateDockerContainer(DockerRunner runner) =>
       PostgreSQLContainer(this, runner);
 
+  /// The port the server listens on inside the container: the `port` of
+  /// [settings] (which overrides [postgresPort] in the server arguments),
+  /// else [postgresPort], else `5432`. The Unix socket is named after it
+  /// too, so the commands run inside the container (`psql`, `pg_isready`)
+  /// need it.
+  int get serverPort =>
+      int.tryParse(settings?['port']?.trim() ?? '') ?? postgresPort ?? 5432;
+
+  /// Where `pg_isready` connects inside the container: the first directory
+  /// of `unix_socket_directories` in [settings], else the image's default
+  /// (`/var/run/postgresql`); `127.0.0.1` (TCP) only if [settings] turn
+  /// the Unix sockets off (an empty `unix_socket_directories`).
+  /// A Unix socket doesn't depend on `listen_addresses`, which may leave
+  /// out `127.0.0.1`. Used by [PostgreSQLContainer.waitReadyForConnections].
+  String get _readinessHost {
+    var directories = settings?['unix_socket_directories'];
+    if (directories == null) return '/var/run/postgresql';
+
+    var first = directories
+        .split(',')
+        .map((d) => d.trim().replaceAll("'", '').replaceAll('"', ''))
+        .firstWhere((d) => d.isNotEmpty, orElse: () => '');
+
+    return first.isNotEmpty ? first : '127.0.0.1';
+  }
+
   /// Waits until the server accepts connections (see
   /// [PostgreSQLContainer.waitReadyForConnections]), for a container just
   /// started and for one attached to (see [DockerRunOptions.reuse]).
@@ -346,6 +372,21 @@ Future<bool> _waitUntilReady(DockerContainer container,
   }
 }
 
+/// A shell condition, true once the image's `docker-entrypoint.sh` handed
+/// over to the server (`exec`): no process runs it anymore.
+///
+/// During the first-time setup, the official PostgreSQL and MySQL
+/// entrypoints run a temporary server on the same Unix socket as the
+/// server that stays (`pg_isready` and `mysqladmin ping` would accept
+/// it), then stop it. Images without that entrypoint always pass.
+///
+/// `docker-entrypoin[t]`: the pattern doesn't match its own text, which is
+/// in the command line of this script's shell and of `grep` itself.
+/// `grep -s` ignores processes gone while reading `/proc`.
+/// Used by the `waitReadyForConnections` of the database containers.
+const String _entrypointDoneCondition =
+    r'! grep -qs "docker-entrypoin[t]" /proc/[0-9]*/cmdline';
+
 /// A database name accepted by the database containers' `createDatabase`,
 /// `dropDatabase`... and `database` parameters: ASCII letters, digits and
 /// `_`, not starting with a digit, at most 63 characters (the PostgreSQL
@@ -368,25 +409,29 @@ class PostgreSQLContainer extends DockerContainer {
 
   PostgreSQLContainer(this.config, DockerRunner runner) : super(runner);
 
-  /// Waits until the server accepts TCP connections, checked with
-  /// `pg_isready` inside the container. Returns `false` after [timeout],
-  /// or if the container stops.
+  /// Waits until the server accepts connections, checked with `pg_isready`
+  /// inside the container. Returns `false` after [timeout], or if the
+  /// container stops.
   ///
-  /// Through TCP (`-h 127.0.0.1`) because the temporary server of the
-  /// first-time setup only listens on a Unix socket: it isn't the server
-  /// that stays.
+  /// - On the server's port ([PostgreSQLContainerConfig.serverPort], which
+  ///   the `port` of the config's settings can set).
+  /// - Through the Unix socket, so it doesn't depend on `listen_addresses`
+  ///   (see [PostgreSQLContainerConfig._readinessHost]).
+  /// - Only once the image's entrypoint handed over to the server (see
+  ///   [_entrypointDoneCondition]): the temporary server of the first-time
+  ///   setup listens on the same socket, but isn't the server that stays.
   Future<bool> waitReadyForConnections(
           {Duration timeout = defaultReadyForConnectionsTimeout}) =>
       _waitUntilReady(this, () async {
-        var exitCode = await execAndWaitExit('pg_isready', [
-          '-q',
-          '-h',
-          '127.0.0.1',
-          '-p',
-          '${config.postgresPort ?? 5432}',
-          '-U',
+        // The values are positional parameters: no quoting needed.
+        var exitCode = await execAndWaitExit('sh', [
+          '-c',
+          'pg_isready -q -h "\$1" -p "\$2" -U "\$3" -d "\$4" && '
+              '$_entrypointDoneCondition',
+          'sh',
+          config._readinessHost,
+          '${config.serverPort}',
           config.pgUser,
-          '-d',
           config.pgDatabase,
         ]);
         return exitCode == 0;
@@ -456,6 +501,9 @@ class PostgreSQLContainer extends DockerContainer {
       '-t',
       '-v',
       'ON_ERROR_STOP=1',
+      // The socket is named after the port (see `serverPort`):
+      '-p',
+      '${config.serverPort}',
       '-U',
       config.pgUser,
       '-d',
@@ -505,6 +553,9 @@ class PostgreSQLContainer extends DockerContainer {
         'psql',
         '-v',
         'ON_ERROR_STOP=1',
+        // The socket is named after the port (see `serverPort`):
+        '-p',
+        '${config.serverPort}',
         '-U',
         config.pgUser,
         '-d',
@@ -589,7 +640,7 @@ class PostgreSQLContainer extends DockerContainer {
 
     var script = '''#!/bin/bash
 export PGPASSWORD="${config.pgPassword}";
-psql -U ${config.pgUser} -d $db -c $cmdQuoted
+psql -p ${config.serverPort} -U ${config.pgUser} -d $db -c $cmdQuoted
 ''';
 
     var process = await execShell(script);
@@ -799,24 +850,30 @@ class MySQLContainer extends DockerContainer {
     'sys',
   };
 
-  /// Waits until the server accepts TCP connections, checked with
+  /// Waits until the server accepts connections, checked with
   /// `mysqladmin ping` inside the container. Returns `false` after
   /// [timeout], or if the container stops.
   ///
-  /// Through TCP (`-h 127.0.0.1`) because the temporary server of the
-  /// first-time setup runs with `--skip-networking`: it isn't the server
-  /// that stays.
+  /// - Through the Unix socket (the `socket` of the config's settings, if
+  ///   set), so it depends neither on the `port` nor on the
+  ///   `bind-address` of the settings.
+  /// - Only once the image's entrypoint handed over to the server (see
+  ///   [_entrypointDoneCondition]): the temporary server of the first-time
+  ///   setup listens on the same socket, but isn't the server that stays.
   Future<bool> waitReadyForConnections(
           {Duration timeout = defaultReadyForConnectionsTimeout}) =>
       _waitUntilReady(this, () async {
-        var exitCode = await execAndWaitExit('env', [
-          'MYSQL_PWD=${config.dbPassword}',
-          'mysqladmin',
-          'ping',
-          '--silent',
-          '-h',
-          '127.0.0.1',
-          '-uroot',
+        var socket = config.settings?['socket']?.trim() ?? '';
+
+        // The values are positional parameters: no quoting needed.
+        var exitCode = await execAndWaitExit('sh', [
+          '-c',
+          // `${2:+...}`: the socket option only if set.
+          'MYSQL_PWD="\$1" mysqladmin ping --silent -uroot '
+              '\${2:+"--socket=\$2"} && $_entrypointDoneCondition',
+          'sh',
+          config.dbPassword,
+          socket,
         ]);
         return exitCode == 0;
       }, timeout);

@@ -10,11 +10,24 @@ per test file, removed when the run ends.
   refuses a name in use, so of runs starting at the same moment, in any
   process, exactly one starts the container; the others wait until it runs
   (`DockerHostLocal.sharedContainerWaitTimeout`) and attach to it. Every
-  runner, the starting one included, follows its logs.
+  runner follows its logs: the starting one from the start, an attached one
+  from attach time only (`docker logs --follow --tail 0`, no replay of the
+  whole log per client). An attached runner is ready at once (after the
+  container's Docker healthcheck passes, if it has one); the database
+  configs then wait for `pg_isready` / `mysqladmin ping`.
+  - Only a `docker run` failing because the name is in use counts as losing
+    the race. Any other failure (e.g. a host port already allocated) throws
+    a `StateError` with Docker's error at once, after removing the container
+    that run created (by its ID, from the cidfile).
   - A container with that name but another config hash (an explicit name) is
     an error: it's never attached to nor removed.
-  - A stopped container with that name and hash (no `--rm`) is removed to free
-    the name.
+  - A stopped container with that name and hash (no `--rm`) is removed (by
+    ID) to free the name, once per run: if it's stopped again, the run
+    throws a `StateError` with its exit code and last log lines (a container
+    failing on start isn't restarted in a loop).
+  - A container left `created` (its run killed between create and start)
+    for longer than `DockerHostLocal.sharedContainerCreatedGracePeriod`
+    (10s) is removed and the run starts it; stuck again, it throws.
 - **Release on stop**: `DockerRunner.isShared` / `DockerContainer.isShared`: a
   runner of a `reuse` run. `stop()` on a shared runner only releases it
   (`release()`): it stops following the logs and is forgotten, and the
@@ -28,18 +41,24 @@ per test file, removed when the run ends.
   `DockerRunOptions.stopWhenProcessExits` (a `pid` on the Docker host
   machine): when a container is started (not when attached to), a detached
   watcher waits until that process no longer exists, then runs
-  `docker rm -f`. It outlives the process that spawned it, also when killed
-  (`kill -9`). macOS/Linux: a `sh` loop on `kill -0`; Windows: a PowerShell
-  loop on `Get-Process`. `DockerHostLocal.spawnContainerReaper`.
+  `docker rm -f` on the container's ID (never its name, which a later,
+  unrelated container may have taken). It ends early, removing nothing,
+  once the container no longer exists (checked every 10s). It outlives the
+  process that spawned it, also when killed (`kill -9`). macOS/Linux: a
+  `sh` loop on `kill -0`; Windows: a PowerShell loop on `Get-Process`.
+  `DockerHostLocal.spawnContainerReaper`.
   - Not a Docker argument; part of the config hash (runs of other processes
     get other containers), of `toJson` / `fromJson` and of the console
     properties (`stop-when-process-exits`).
   - A remote host refuses it (`ArgumentError`): the `pid` would be of another
     machine.
 - **Readiness**: `PostgreSQLContainer.waitReadyForConnections` (`pg_isready`)
-  and `MySQLContainer.waitReadyForConnections` (`mysqladmin ping`), over TCP
-  inside the container, so the temporary server of the first-time setup
-  doesn't count. Their configs wait for it (up to
+  and `MySQLContainer.waitReadyForConnections` (`mysqladmin ping`), through
+  the Unix socket inside the container (independent of `listen_addresses` /
+  `bind-address`; PostgreSQL on the server's port, MySQL on the `socket` of
+  the settings, if set), once the image's entrypoint handed over to the
+  server, so the temporary server of the first-time setup doesn't count.
+  Their configs wait for it (up to
   `defaultReadyForConnectionsTimeout`, 60s) after starting or attaching, and
   throw a `StateError` if the server never accepts connections.
 - **Multiple databases** on `PostgreSQLContainer` and `MySQLContainer`:
@@ -55,6 +74,10 @@ per test file, removed when the run ends.
     they're also quoted as identifiers.
 - `DockerHostLocal.getRunnerByName` prefers a running runner (several can
   follow one shared container).
+- `PostgreSQLContainerConfig.serverPort`: the `port` of `settings`, else
+  `postgresPort`, else 5432. `psql` commands run inside the container
+  (`runSQL`, `runSQLScript`, `psqlCMD`, the database methods) pass it, so a
+  server on another port works.
 - `PostgreSQLContainer.runSQLScript`: the temporary script name has a random
   part (runs from other processes can share the container).
 

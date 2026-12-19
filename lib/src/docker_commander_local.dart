@@ -411,10 +411,6 @@ class DockerHostLocal extends DockerHost {
     var process = await Process.start(dockerBinaryPath!, cmdArgs);
 
     var stopWhenProcessExits = runOptions.stopWhenProcessExits;
-    if (stopWhenProcessExits != null) {
-      await spawnContainerReaper(dockerBinaryPath!, stopWhenProcessExits,
-          containerInfos.containerName);
-    }
 
     var containerNetwork = containerInfos.containerNetwork;
 
@@ -438,6 +434,21 @@ class DockerHostLocal extends DockerHost {
     _processes[instanceID] = runner;
 
     var ok = await _initializeAndWaitReady(runner, () async {
+      // After `initialize`, which resolves the container ID from the
+      // cidfile: the watcher removes the container by its ID, never by
+      // its name (see [spawnContainerReaper]).
+      if (stopWhenProcessExits != null) {
+        var containerId = runner.id;
+        if (containerId != null && containerId.isNotEmpty) {
+          await spawnContainerReaper(
+              dockerBinaryPath!, stopWhenProcessExits, containerId);
+        } else {
+          _log.warning("Can't resolve the ID of container "
+              '`${runner.containerName}`: it won\'t be removed when process '
+              '$stopWhenProcessExits exits');
+        }
+      }
+
       if (containerNetwork != null) {
         await _configureContainerNetwork(containerNetwork, runner);
       }
@@ -457,6 +468,15 @@ class DockerHostLocal extends DockerHost {
   /// container with its name to be running: started by another run at the
   /// same moment, or an old one with that name being removed.
   static Duration sharedContainerWaitTimeout = Duration(minutes: 3);
+
+  /// How long a container with the shared name may stay `created` (created
+  /// but never started) before a run that didn't create it removes it.
+  ///
+  /// `docker run -d` creates and starts the container in one command, so a
+  /// container stays `created` only for a moment, unless the process that
+  /// ran it was killed in between. Without this, such a leftover would
+  /// block every later run until [sharedContainerWaitTimeout].
+  static Duration sharedContainerCreatedGracePeriod = Duration(seconds: 10);
 
   /// The name of a container run with [DockerRunOptions.reuse] and no
   /// explicit name: derived from its [configHash] (see [computeConfigHash]),
@@ -509,48 +529,97 @@ class DockerHostLocal extends DockerHost {
     var deadline = DateTime.now().add(sharedContainerWaitTimeout);
     var retry = 0;
 
+    // This run removes at most one stopped container and one stale
+    // `created` container: a container that keeps exiting (a crash loop)
+    // or never starts is reported as an error, not hidden by removing and
+    // starting it again until the timeout.
+    var exitedRemoved = false;
+    var staleCreatedRemoved = false;
+
+    // When this run first saw the current container `created` (see
+    // [sharedContainerCreatedGracePeriod]); keyed by its ID, so another
+    // container with the name restarts the count.
+    String? createdSeenId;
+    DateTime? createdSeenAt;
+
     while (true) {
       var state = await _inspectSharedContainer(name);
 
       if (state == null) {
-        var started = await _startSharedContainer(
+        // Throws on any failure other than losing the race for the name:
+        var containerId = await _startSharedContainer(
             image, version, imageArgs, name, runOptions);
 
-        if (started) {
+        if (containerId != null) {
           var stopWhenProcessExits = runOptions.stopWhenProcessExits;
           if (stopWhenProcessExits != null) {
             await spawnContainerReaper(
-                dockerBinaryPath!, stopWhenProcessExits, name);
+                dockerBinaryPath!, stopWhenProcessExits, containerId);
           }
           return attach(isReused: false);
         }
         // Another run took the name first: inspect it again below.
       } else {
-        var (status, hash) = state;
-
         // A container with that name, but another configuration (only
         // possible with an explicit name): never attach to it or remove it.
-        if (hash != configHash) {
+        if (state.configHash != configHash) {
           throw StateError('Container name `$name` is in use by a container '
-              'with another configuration (config hash: `$hash`, '
+              'with another configuration (config hash: `${state.configHash}`, '
               'expected: `$configHash`)');
         }
 
-        if (status == 'running') {
-          return attach(isReused: true);
-        } else if (status == 'exited' || status == 'dead') {
-          // Stopped but not removed (no `--rm`, or not yet): remove it to
-          // free the name. Several runs may try it; only one succeeds.
-          await DockerCMD.removeContainer(this, name);
+        switch (state.status) {
+          case 'running':
+            // With a Docker healthcheck, waits until it passes: the run that
+            // started it may still be initializing it.
+            if (state.health != 'starting') {
+              return attach(isReused: true);
+            }
+          case 'exited' || 'dead':
+            if (exitedRemoved) {
+              // Started again (by another run) since this run removed the
+              // stopped one, and stopped again: it fails on start.
+              throw StateError('Shared container `$name` exited '
+                  '(exit code: ${state.exitCode}) after being started '
+                  'again: it seems to fail on start.'
+                  '${await _containerLogsTail(state.id)}');
+            }
+            // Stopped but not removed (no `--rm`, or not yet): remove it to
+            // free the name. By ID: a run may have replaced it meanwhile.
+            // Several runs may try it; only one succeeds.
+            _log.info('Removing stopped shared container `$name` '
+                '(exit code: ${state.exitCode})');
+            await DockerCMD.removeContainer(this, state.id, force: true);
+            exitedRemoved = true;
+          case 'created':
+            if (createdSeenId != state.id) {
+              createdSeenId = state.id;
+              createdSeenAt = DateTime.now();
+            } else if (DateTime.now().difference(createdSeenAt!) >
+                sharedContainerCreatedGracePeriod) {
+              if (staleCreatedRemoved) {
+                throw StateError('Shared container `$name` stays `created` '
+                    '(never started) for more than '
+                    '${sharedContainerCreatedGracePeriod.inSeconds}s, '
+                    'after removing a stale one.');
+              }
+              // Not started by now: left by a run killed between creating
+              // and starting it. Removed so this run can start it.
+              _log.warning('Removing shared container `$name` stuck in '
+                  '`created` for more than '
+                  '${sharedContainerCreatedGracePeriod.inSeconds}s');
+              await DockerCMD.removeContainer(this, state.id, force: true);
+              staleCreatedRemoved = true;
+            }
+          // `restarting`, `removing` or `paused`: wait.
         }
-        // `created` (another run is starting it), `restarting`, `removing`
-        // or `paused`: wait.
       }
 
       if (DateTime.now().isAfter(deadline)) {
         throw TimeoutException(
             'Shared container `$name` not running after waiting '
-            '${sharedContainerWaitTimeout.inSeconds}s (state: ${state?.$1})',
+            '${sharedContainerWaitTimeout.inSeconds}s '
+            '(state: ${state?.status})',
             sharedContainerWaitTimeout);
       }
 
@@ -559,33 +628,75 @@ class DockerHostLocal extends DockerHost {
     }
   }
 
-  /// Returns the status (`running`, `created`, `exited`...) and the
-  /// [DockerRunOptions.labelConfigHash] label of the container [name],
-  /// or `null` if there's no container with that name.
-  /// Used by [_runShared].
-  Future<(String, String)?> _inspectSharedContainer(String name) async {
+  /// Returns the state of the container [name] (see
+  /// [_SharedContainerState]), or `null` if there's no container with that
+  /// name. Used by [_runShared].
+  Future<_SharedContainerState?> _inspectSharedContainer(String name) async {
     var result = await Process.run(dockerBinaryPath!, [
       'container',
       'inspect',
       '--format',
-      '{{.State.Status}} '
+      // `|`-separated: the label may be missing (`<no value>`) or empty.
+      '{{.Id}}|{{.State.Status}}|{{.State.ExitCode}}|'
+          // `index`: `.State.Health` fails (missing map key) on a container
+          // without a healthcheck; `index` gives an empty value instead.
+          '{{with index .State "Health"}}{{.Status}}{{end}}|'
           '{{index .Config.Labels "${DockerRunOptions.labelConfigHash}"}}',
       name,
     ]);
-    if (result.exitCode != 0) return null;
+    if (result.exitCode != 0) {
+      var stderr = '${result.stderr}'.trim();
+      if (stderr.contains('No such')) return null;
+      // Any other failure (a bad template, the daemon unreachable) must not
+      // read as "no container": [_runShared] would try to start it, lose
+      // the race to the running one, and loop until the timeout.
+      throw StateError("Can't inspect shared container `$name` "
+          '(exit code: ${result.exitCode}): $stderr');
+    }
 
-    var parts = '${result.stdout}'.trim().split(' ');
-    return (parts.first, parts.length > 1 ? parts[1] : '');
+    var parts = '${result.stdout}'.trim().split('|');
+    String part(int i) => i < parts.length ? parts[i].trim() : '';
+
+    return _SharedContainerState(
+      id: part(0),
+      status: part(1),
+      exitCode: int.tryParse(part(2)),
+      health: part(3),
+      configHash: part(4),
+    );
+  }
+
+  /// Returns the last lines of the logs of the container [containerId],
+  /// formatted to be appended to an error message (or an empty string if
+  /// they can't be read). Used by [_runShared] to show why a shared
+  /// container exited.
+  Future<String> _containerLogsTail(String containerId,
+      {int lines = 20}) async {
+    try {
+      var result = await Process.run(
+          dockerBinaryPath!, ['logs', '--tail', '$lines', containerId]);
+      // The container's STDOUT and STDERR, in no particular order:
+      var output = '${result.stdout}${result.stderr}'.trim();
+      if (output.isEmpty) return '';
+      return '\nLast log lines:\n$output';
+    } catch (_) {
+      return '';
+    }
   }
 
   /// Starts the shared container [name] detached (`docker run -d`).
-  /// Returns `false` if the name is already in use (another run took it
-  /// first). Throws a [StateError] for any other failure.
-  /// Used by [_runShared].
-  Future<bool> _startSharedContainer(String image, String? version,
+  ///
+  /// Returns its container ID, or `null` if another run took the name
+  /// first (see [DockerRunOptions.reuse]). Throws a [StateError] with
+  /// Docker's error for any other failure, after removing the container
+  /// this run created, if any. Used by [_runShared].
+  Future<String?> _startSharedContainer(String image, String? version,
       List<String>? imageArgs, String name, DockerRunOptions runOptions) async {
     var containerInfos =
-        buildContainerArgsWithOptions('run', image, version, name, runOptions);
+        buildContainerArgsWithOptions('run', image, version, name, runOptions,
+            // Docker writes the ID when it creates the container, even if
+            // starting it then fails: identifies a container this run created.
+            addCIDFile: true);
 
     var cmdArgs = containerInfos.args!;
     // Detached: the container doesn't depend on a `docker run` process
@@ -599,26 +710,81 @@ class DockerHostLocal extends DockerHost {
 
     _log.info('run[CMD]>\t$dockerBinaryPath ${cmdArgs.join(' ')}');
 
-    var result = await Process.run(dockerBinaryPath!, cmdArgs);
-    if (result.exitCode == 0) return true;
+    var idFile = containerInfos.idFile!;
 
-    // Lost the race for the name. Docker reserves the name before the
-    // container can be inspected, so the error is the reliable sign:
-    // `Conflict. The container name "/x" is already in use by container...`
-    var stderr = '${result.stderr}';
-    if (stderr.contains('is already in use') ||
-        await _inspectSharedContainer(name) != null) {
-      return false;
+    try {
+      var result = await Process.run(dockerBinaryPath!, cmdArgs);
+
+      if (result.exitCode == 0) {
+        // `docker run -d` prints the ID as its last line of output:
+        var stdoutLines = '${result.stdout}'
+            .split('\n')
+            .map((l) => l.trim())
+            .where((l) => l.isNotEmpty);
+        var id = _readContainerIDFile(idFile) ??
+            stdoutLines.lastOrNull ??
+            (await _inspectSharedContainer(name))?.id;
+        if (id == null || id.isEmpty) {
+          throw StateError(
+              "Started shared container `$name`, but can't resolve its ID");
+        }
+        return id;
+      }
+
+      var stderr = '${result.stderr}'.trim();
+
+      // Lost the race for the name: the only failure that means another
+      // run is starting this container. Docker reserves the name when
+      // creating, so the error is the reliable sign:
+      // `Conflict. The container name "/x" is already in use by container...`
+      if (stderr.contains('is already in use')) {
+        return null;
+      }
+
+      // Any other failure is a real error, reported as is. The container
+      // may have been created but not started (e.g. a host port already
+      // allocated: exit code 125, state `created`), which would block
+      // later runs: removed by the ID this run got, never by name.
+      var createdId = _readContainerIDFile(idFile);
+      if (createdId != null) {
+        await DockerCMD.removeContainer(this, createdId, force: true);
+      }
+
+      throw StateError('Error running shared container `$name` '
+          '(exit code: ${result.exitCode}): $stderr');
+    } finally {
+      try {
+        if (idFile.existsSync()) idFile.deleteSync();
+      } catch (_) {}
     }
+  }
 
-    throw StateError('Error running shared container `$name` '
-        '(exit code: ${result.exitCode}): ${stderr.trim()}');
+  /// Returns the container ID in the cidfile [idFile] (`docker run
+  /// --cidfile`), or `null` if it doesn't exist (yet) or is empty.
+  /// Unlike [_getContainerID] it doesn't wait for the file: used after the
+  /// `docker run` exited, by [_startSharedContainer].
+  static String? _readContainerIDFile(File idFile) {
+    try {
+      if (!idFile.existsSync()) return null;
+      var id = idFile.readAsStringSync().trim();
+      return id.isNotEmpty ? id : null;
+    } catch (_) {
+      return null;
+    }
   }
 
   /// Spawns a detached process that waits until the process [pid] (on
   /// this machine) no longer exists, then removes the container
-  /// [containerName] (`docker rm -f`). See
+  /// [containerId] (`docker rm -f`). See
   /// [DockerRunOptions.stopWhenProcessExits].
+  ///
+  /// - By ID, never by name: when [pid] exits, the container may be long
+  ///   gone, and its name taken by another, unrelated container.
+  /// - Every 10 seconds it also checks that the container still exists,
+  ///   and ends (removing nothing) once Docker reports it doesn't
+  ///   (`No such container`), so watchers don't pile up. Any other
+  ///   inspect error (the daemon unreachable for a moment) keeps it
+  ///   watching.
   ///
   /// The watcher runs in its own session (`ProcessStartMode.detached`), so
   /// it outlives the calling process, even when that one is killed. It
@@ -627,7 +793,7 @@ class DockerHostLocal extends DockerHost {
   ///
   /// Returns `false` (and logs a warning) if the watcher can't be started.
   static Future<bool> spawnContainerReaper(
-      String dockerBinaryPath, int pid, String containerName) async {
+      String dockerBinaryPath, int pid, String containerId) async {
     late final String executable;
     late final List<String> args;
 
@@ -635,16 +801,23 @@ class DockerHostLocal extends DockerHost {
       // Single-quoted PowerShell strings: a `'` is escaped as `''`.
       String quote(String s) => "'${s.replaceAll("'", "''")}'";
 
+      var docker = quote(dockerBinaryPath);
+      var id = quote(containerId);
+
       executable = 'powershell';
       args = [
         '-NoProfile',
         '-NonInteractive',
         '-Command',
-        '\$p = $pid; '
-            'while (Get-Process -Id \$p -ErrorAction SilentlyContinue) '
-            '{ Start-Sleep -Seconds 1 }; '
-            '& ${quote(dockerBinaryPath)} rm -f ${quote(containerName)} '
-            '*> \$null',
+        '\$p = $pid; \$i = 0; '
+            'while (Get-Process -Id \$p -ErrorAction SilentlyContinue) { '
+            'Start-Sleep -Seconds 1; \$i++; '
+            'if (\$i % 10 -eq 0) { '
+            '\$o = & $docker container inspect --format . $id 2>&1 '
+            '| Out-String; '
+            "if (\$LASTEXITCODE -ne 0 -and \$o -match 'No such') { exit 0 } "
+            '} }; '
+            '& $docker rm -f $id *> \$null',
       ];
     } else {
       // The values are passed as positional parameters (`$1`...), so they
@@ -653,23 +826,30 @@ class DockerHostLocal extends DockerHost {
       executable = '/bin/sh';
       args = [
         '-c',
-        r'while kill -0 "$1" 2>/dev/null; do sleep 1; done; '
+        r'i=0; '
+            r'while kill -0 "$1" 2>/dev/null; do '
+            r'sleep 1; i=$((i+1)); '
+            r'if [ $((i % 10)) -eq 0 ]; then '
+            r'o=$("$2" container inspect --format . "$3" 2>&1) || '
+            r'case "$o" in *"No such"*) exit 0;; esac; '
+            r'fi; '
+            r'done; '
             r'"$2" rm -f "$3" >/dev/null 2>&1',
         'docker_commander-reaper',
         '$pid',
         dockerBinaryPath,
-        containerName,
+        containerId,
       ];
     }
 
     try {
       await Process.start(executable, args, mode: ProcessStartMode.detached);
-      _log.info('Container `$containerName` will be removed when process '
+      _log.info('Container `$containerId` will be removed when process '
           '$pid exits');
       return true;
     } catch (e, s) {
       _log.warning(
-          "Can't start the watcher that removes container `$containerName` "
+          "Can't start the watcher that removes container `$containerId` "
           'when process $pid exits',
           e,
           s);
@@ -680,6 +860,18 @@ class DockerHostLocal extends DockerHost {
   /// Attaches a runner to the running container [containerName]
   /// (see [DockerRunOptions.reuse]), following its logs.
   /// - [isReused]: `false` for the run that started the container.
+  ///
+  /// The run that started the container follows its logs from the start,
+  /// and waits for its output to be ready as a plain [run] does.
+  ///
+  /// A run that attaches to a container already running follows its logs
+  /// from now on only (`--tail 0`) and counts as ready at once: replaying
+  /// the whole log for every attached runner, and buffering it again,
+  /// grows with every client (with `log_statement=all`, roughly
+  /// quadratically). Readiness of an attached container comes from
+  /// elsewhere: its Docker healthcheck, if any (see [_runShared]), and the
+  /// `initializeContainer` of its config (`pg_isready`, `mysqladmin ping`
+  /// for the database containers).
   Future<DockerRunner> _attachRunner(
       int instanceID,
       String containerName,
@@ -691,10 +883,20 @@ class DockerHostLocal extends DockerHost {
       OutputReadyFunction stderrReadyFunction,
       OutputReadyType outputReadyType,
       {required bool isReused}) async {
-    // The logs replay from the start, so the ready functions see the
-    // container's startup output again:
-    var cmdArgs = ['logs', '--follow', containerName];
+    var cmdArgs = [
+      'logs',
+      '--follow',
+      // Only output from now on (see above):
+      if (isReused) ...['--tail', '0'],
+      containerName,
+    ];
     _log.info('attach[CMD]>\t$dockerBinaryPath ${cmdArgs.join(' ')}');
+
+    if (isReused) {
+      // Its startup output isn't replayed: the ready functions would never
+      // see it.
+      outputReadyType = OutputReadyType.startsReady;
+    }
 
     var process = await Process.start(dockerBinaryPath!, cmdArgs);
 
@@ -1541,4 +1743,36 @@ Future<bool> isFreeListenPort(int port, {Duration? testTimeout}) async {
   } catch (_) {
     return true;
   }
+}
+
+/// The state of a container with a shared name (see
+/// [DockerRunOptions.reuse]), from `docker container inspect`. Used by
+/// [DockerHostLocal._runShared] to decide whether to attach to it, wait,
+/// or remove it.
+class _SharedContainerState {
+  /// The full container ID: removals target this container only, even if
+  /// another one takes the name meanwhile.
+  final String id;
+
+  /// `created`, `running`, `exited`, `dead`, `restarting`, `removing` or
+  /// `paused`.
+  final String status;
+
+  /// The exit code of an `exited` container.
+  final int? exitCode;
+
+  /// The Docker healthcheck status (`starting`, `healthy`, `unhealthy`),
+  /// or empty without a healthcheck.
+  final String health;
+
+  /// The [DockerRunOptions.labelConfigHash] label (`<no value>` if
+  /// missing).
+  final String configHash;
+
+  _SharedContainerState(
+      {required this.id,
+      required this.status,
+      required this.exitCode,
+      required this.health,
+      required this.configHash});
 }

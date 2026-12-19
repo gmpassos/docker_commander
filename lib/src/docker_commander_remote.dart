@@ -261,6 +261,13 @@ class DockerHostRemote extends DockerHost {
     outputReadyType ??= DockerHost.resolveOutputReadyType(
         stdoutReadyFunction, stderrReadyFunction);
 
+    // The server attached to an already running shared container, and
+    // follows its logs from that moment only (no replay of the startup
+    // output): ready at once, as on a local host.
+    if (isReused) {
+      outputReadyType = OutputReadyType.startsReady;
+    }
+
     stdoutReadyFunction ??= (outputStream, data) => true;
     stderrReadyFunction ??= (outputStream, data) => true;
 

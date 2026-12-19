@@ -130,6 +130,235 @@ Future<void> main() async {
       expect(await dc.isContainerRunning(container.name), isFalse);
     });
 
+    /// Runs `docker` (from the `PATH`) with [args]; returns its STDOUT,
+    /// trimmed (STDERR appended if it fails).
+    Future<String> docker(List<String> args) async {
+      var result = await Process.run('docker', args);
+      var out = '${result.stdout}'.trim();
+      return result.exitCode == 0 ? out : '$out ${result.stderr}'.trim();
+    }
+
+    /// A shared (`reuse`) `alpine` container running [script], labeled for
+    /// this test.
+    Future<DockerContainer> runAlpineShared(DockerCommander dc,
+        {String script = 'echo started; sleep 600',
+        List<String>? ports,
+        OutputReadyFunction? ready}) async {
+      var container = await dc.run(
+        'alpine',
+        imageArgs: ['sh', '-c', script],
+        ports: ports,
+        options: DockerRunOptions(reuse: true, labels: {testLabel: key}),
+        stdoutReadyFunction: ready ?? (output, data) => true,
+      );
+      return container!;
+    }
+
+    test('a failed start (port in use) reports Docker\'s error at once',
+        () async {
+      var dc = await newCommander();
+
+      // A free port, then taken by another container (Docker Desktop
+      // doesn't always refuse a port held by a host process):
+      var probe = await ServerSocket.bind(InternetAddress.anyIPv4, 0);
+      var port = probe.port;
+      await probe.close();
+
+      var occupier = 'docker_commander-test-port-$key';
+      await docker([
+        'run',
+        '-d',
+        '--rm',
+        '--name',
+        occupier,
+        '-p',
+        '$port:80',
+        'alpine',
+        'sleep',
+        '600',
+      ]);
+
+      try {
+        var sw = Stopwatch()..start();
+
+        // `docker run` creates the container, then fails to start it
+        // (exit code 125, "port is already allocated"):
+        await expectLater(
+            runAlpineShared(dc, ports: ['$port:80']),
+            throwsA(isA<StateError>().having(
+                (e) => e.message,
+                'message',
+                allOf(contains('Error running shared container'),
+                    contains('$port')))));
+
+        _log.info('Failed in ${sw.elapsedMilliseconds}ms');
+        // Not the 3 minutes of waiting for a container that never runs:
+        expect(sw.elapsed, lessThan(Duration(seconds: 30)));
+      } finally {
+        await docker(['rm', '-f', occupier]);
+      }
+
+      // The container it created (not started) is removed, so it doesn't
+      // block later runs:
+      expect(await dc.listContainersByLabel({testLabel: key}), isEmpty);
+
+      // With the port free, the same run now works:
+      var container = await runAlpineShared(dc, ports: ['$port:80']);
+      expect(container.isReused, isFalse);
+    });
+
+    /// Starts a shared `alpine` container, then removes it and returns its
+    /// name and config-hash label, to create a leftover with the same
+    /// identity.
+    Future<(String, String)> sharedIdentity(DockerCommander dc) async {
+      var container = await runAlpineShared(dc);
+      var name = container.name;
+      var hash = await docker([
+        'container',
+        'inspect',
+        '--format',
+        '{{index .Config.Labels "${DockerRunOptions.labelConfigHash}"}}',
+        name,
+      ]);
+      expect(await container.stop(force: true, timeout: Duration(seconds: 1)),
+          isTrue);
+      await docker(['rm', '-f', name]);
+      return (name, hash);
+    }
+
+    test('a stale `created` container is removed, not waited on', () async {
+      var dc = await newCommander();
+      var (name, hash) = await sharedIdentity(dc);
+
+      // As left by a run killed between creating and starting it:
+      await docker([
+        'create',
+        '--name',
+        name,
+        '--label',
+        '${DockerRunOptions.labelConfigHash}=$hash',
+        '--label',
+        '$testLabel=$key',
+        'alpine',
+        'sleep',
+        '600',
+      ]);
+      expect(
+          await docker(
+              ['container', 'inspect', '-f', '{{.State.Status}}', name]),
+          equals('created'));
+
+      var gracePeriod = DockerHostLocal.sharedContainerCreatedGracePeriod;
+      DockerHostLocal.sharedContainerCreatedGracePeriod = Duration(seconds: 2);
+      try {
+        var sw = Stopwatch()..start();
+        var container = await runAlpineShared(dc);
+        _log.info('Started in ${sw.elapsedMilliseconds}ms');
+
+        expect(container.isReused, isFalse);
+        expect(container.name, equals(name));
+        expect(sw.elapsed, lessThan(Duration(seconds: 30)));
+      } finally {
+        DockerHostLocal.sharedContainerCreatedGracePeriod = gracePeriod;
+      }
+    });
+
+    test('a stopped container is removed once and started again', () async {
+      var dc = await newCommander();
+      var (name, hash) = await sharedIdentity(dc);
+
+      // A stopped container with the same identity (no `--rm`):
+      await docker([
+        'run',
+        '--name',
+        name,
+        '--label',
+        '${DockerRunOptions.labelConfigHash}=$hash',
+        '--label',
+        '$testLabel=$key',
+        'alpine',
+        'true',
+      ]);
+      expect(
+          await docker(
+              ['container', 'inspect', '-f', '{{.State.Status}}', name]),
+          equals('exited'));
+
+      var container = await runAlpineShared(dc);
+      expect(container.isReused, isFalse);
+      expect(container.name, equals(name));
+      expect(await dc.isContainerRunning(name), isTrue);
+    });
+
+    test('an attached runner follows the logs from attach time only', () async {
+      var dc1 = await newCommander();
+      var dc2 = await newCommander();
+
+      const script = 'echo first-marker; '
+          'while true; do echo tick; sleep 0.2; done';
+
+      var first = await runAlpineShared(dc1,
+          script: script,
+          ready: (output, data) => '$data'.contains('first-marker'));
+      expect(first.isReused, isFalse);
+      // The run that started it follows the logs from the start:
+      expect(first.stdout!.asString, contains('first-marker'));
+
+      // Its ready function would never see the marker again: an attached
+      // runner is ready at once.
+      var second = await runAlpineShared(dc2,
+          script: script,
+          ready: (output, data) => '$data'.contains('first-marker'));
+      expect(second.isReused, isTrue);
+
+      await Future.delayed(Duration(seconds: 1));
+
+      var output = second.stdout!.asString;
+      expect(output, contains('tick'), reason: 'follows new output');
+      expect(output, isNot(contains('first-marker')),
+          reason: "doesn't replay the old output");
+    });
+
+    test('stopWhenProcessExits never removes a newer same-named container',
+        () async {
+      var dc = await newCommander();
+      var name = 'docker_commander-test-$key';
+
+      // A process to watch, exiting soon:
+      var watched = await Process.start('sleep', ['8']);
+
+      var old = await dc.run(
+        'alpine',
+        containerName: name,
+        // Prints something: a run is ready on its first output.
+        imageArgs: ['sh', '-c', 'echo started; sleep 600'],
+        options: DockerRunOptions(
+            stopWhenProcessExits: watched.pid, labels: {testLabel: key}),
+      );
+      expect(old, isNotNull);
+
+      // The container is gone (stopped by hand) and its name is taken by
+      // another one before the watched process exits:
+      await docker(['rm', '-f', name]);
+      await old!.waitExit();
+
+      var newer = await dc.run(
+        'alpine',
+        containerName: name,
+        imageArgs: ['sh', '-c', 'echo started; sleep 600'],
+        options: DockerRunOptions(labels: {testLabel: key}),
+      );
+      expect(newer, isNotNull);
+
+      await watched.exitCode;
+      // The watcher checks every second:
+      await Future.delayed(Duration(seconds: 4));
+
+      expect(await dc.isContainerRunning(name), isTrue);
+      expect(await docker(['container', 'inspect', '-f', '{{.Id}}', name]),
+          equals(newer!.id));
+    }, testOn: '!windows');
+
     /// Starts `docker_commander_reaper_child.dart`, which starts a container
     /// with `stopWhenProcessExits` set to its own `pid`. Returns the
     /// child process, the container name and the child `pid`.
@@ -212,6 +441,46 @@ Future<void> main() async {
       _log.info('Removed ${DateTime.now().difference(t0).inMilliseconds}ms '
           'after kill -9');
     }, testOn: '!windows');
+  }, skip: !dockerRunning);
+
+  group('Readiness with server settings', () {
+    late DockerCommander dockerCommander;
+
+    setUp(() async {
+      dockerCommander = DockerCommander(DockerHostLocal());
+      await dockerCommander.initialize();
+    });
+
+    tearDown(() async {
+      await dockerCommander.cleanupSession();
+      await dockerCommander.close();
+    });
+
+    test('PostgreSQL: port and listen_addresses from settings', () async {
+      var config = PostgreSQLContainerConfig(
+        ephemeral: true,
+        // Another port, and no TCP at all: only the Unix socket.
+        settings: {'port': '6543', 'listen_addresses': ''},
+      );
+      expect(config.serverPort, equals(6543));
+
+      var c = await config.run(dockerCommander);
+      expect(await c.waitReadyForConnections(timeout: Duration(seconds: 5)),
+          isTrue);
+      expect(await c.runSQL('SELECT 1 AS one'), contains('one'));
+      expect(await c.listDatabases(), contains('postgres'));
+    });
+
+    test('MySQL: port from settings', () async {
+      var c = await MySQLContainerConfig(
+        ephemeral: true,
+        settings: {'port': '3307'},
+      ).run(dockerCommander);
+
+      expect(await c.waitReadyForConnections(timeout: Duration(seconds: 5)),
+          isTrue);
+      expect(await c.listDatabases(), contains('mydb'));
+    });
   }, skip: !dockerRunning);
 
   group('Multiple databases', () {

@@ -122,7 +122,14 @@ class DockerRunOptions {
   ///   (in any process), exactly one starts the container, and the others
   ///   wait until it runs and attach to it.
   /// - The container runs detached (`docker run -d`); every runner, the one
-  ///   that started it included, follows its logs.
+  ///   that started it included, follows its logs. A runner attached to an
+  ///   already running container follows them from attach time only (no
+  ///   replay), and is ready at once (after its Docker healthcheck passes,
+  ///   if any): its output ready functions don't apply. The database
+  ///   configs check readiness themselves (`pg_isready`,
+  ///   `mysqladmin ping`).
+  /// - A `docker run` failing for any reason other than the name being in
+  ///   use throws a `StateError` with Docker's error.
   /// - Its runners are shared (`DockerRunner.isShared`): `stop()` only
   ///   releases the runner, leaving the container running for the others;
   ///   `stop(force: true)` stops it for all.
@@ -138,7 +145,9 @@ class DockerRunOptions {
   /// When the container is started (not when a run attaches to a reused
   /// one), a detached watcher process is spawned: it checks every second
   /// whether [stopWhenProcessExits] still exists, then removes the
-  /// container. It doesn't depend on the process that started it, so it
+  /// container by its ID (never by name, which a later container may have
+  /// taken). It ends early once the container no longer exists. It doesn't
+  /// depend on the process that started it, so it
   /// also works when that process is killed (`kill -9`). On macOS and
   /// Linux the watcher is a `sh` loop (`kill -0`), on Windows a PowerShell
   /// loop (`Get-Process`).
