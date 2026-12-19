@@ -299,13 +299,8 @@ class PostgreSQLContainerConfig
             return readyForConnections;
           },
         ) {
-    if (pgUser.trim().isEmpty) {
-      throw ArgumentError('Invalid pgUser: $pgUser');
-    }
-
-    if (pgDatabase.trim().isEmpty) {
-      throw ArgumentError('Invalid pgDatabase: $pgDatabase');
-    }
+    _checkConfigName(pgUser, 'pgUser');
+    _checkConfigName(pgDatabase, 'pgDatabase');
 
     if (pgPassword.isEmpty) {
       throw ArgumentError('Invalid pgPassword: empty');
@@ -464,6 +459,25 @@ String _checkDatabaseName(String name, [String parameter = 'name']) {
   return name;
 }
 
+/// A user or database name of a database container config
+/// (`PostgreSQLContainerConfig.pgUser`, `MySQLContainerConfig.dbName`...):
+/// ASCII letters, digits, `_`, `.` and `-`, not starting with `.` or `-`,
+/// at most 63 characters. Laxer than [databaseNamePattern] (a config may
+/// name its database `my-app`), but with nothing a shell or a SQL literal
+/// would interpret: these names also go into SQL (MySQL's `GRANT`).
+final RegExp configNamePattern = RegExp(r'^[A-Za-z0-9_][A-Za-z0-9_.-]{0,62}$');
+
+/// Returns [name] if it matches [configNamePattern], otherwise throws an
+/// [ArgumentError] naming the config [parameter]. Used by the database
+/// container configs, when built and where a name goes into SQL.
+String _checkConfigName(String name, String parameter) {
+  if (!configNamePattern.hasMatch(name)) {
+    throw ArgumentError.value(name, parameter,
+        'Invalid name (expected: ${configNamePattern.pattern})');
+  }
+  return name;
+}
+
 class PostgreSQLContainer extends DockerContainer {
   final PostgreSQLContainerConfig config;
 
@@ -501,7 +515,8 @@ class PostgreSQLContainer extends DockerContainer {
   ///
   /// With a [template], the new database is a copy of it (schema and
   /// data): much faster than creating the same schema again. PostgreSQL
-  /// refuses to copy a template with other open connections.
+  /// refuses to copy a template with other open connections. Any database
+  /// can be the template, including the [config] database.
   ///
   /// Returns `true` if created.
   Future<bool> createDatabase(String name, {String? template}) async {
@@ -509,22 +524,33 @@ class PostgreSQLContainer extends DockerContainer {
     if (template != null) {
       sql += ' TEMPLATE ${_quoteName(template, 'template')}';
     }
-    return await _psqlExec(sql) != null;
+    return await _psqlExec(sql,
+            database:
+                _maintenanceDatabase([name, if (template != null) template])) !=
+        null;
   }
 
   /// Drops the database [name], if it exists. With [force], first closes
   /// its open connections (`WITH (FORCE)`, PostgreSQL 13+); without it,
   /// PostgreSQL refuses to drop a database with open connections.
   ///
-  /// The database of the [config] can't be dropped: commands run
-  /// connected to it.
-  ///
   /// Returns `true` if dropped (or didn't exist).
   Future<bool> dropDatabase(String name, {bool force = false}) async {
     var sql = 'DROP DATABASE IF EXISTS ${_quoteName(name)}';
     if (force) sql += ' WITH (FORCE)';
-    return await _psqlExec(sql) != null;
+    return await _psqlExec(sql, database: _maintenanceDatabase([name])) != null;
   }
+
+  /// The database [createDatabase] and [dropDatabase] connect to: the
+  /// first of `postgres` and `template1` (both created by `initdb`) that
+  /// isn't one of the [involved] databases. PostgreSQL refuses to drop the
+  /// database a command is connected to, and to copy a template with any
+  /// connection to it, this command's own included: connected to the
+  /// [config] database, neither could involve it.
+  static String _maintenanceDatabase(List<String> involved) => const [
+        'postgres',
+        'template1'
+      ].firstWhere((db) => !involved.contains(db), orElse: () => 'postgres');
 
   /// Lists the databases, except templates. Returns `null` on error.
   Future<List<String>?> listDatabases() async {
@@ -683,38 +709,19 @@ class PostgreSQLContainer extends DockerContainer {
   /// Runs in [database] (see [databaseNamePattern]), or the [config]
   /// database by default.
   ///
-  /// Calls [execShell] executing `psql` inside the container.
+  /// Runs `psql -c` inside the container, with [cmdInline] passed as is.
   Future<String?> psqlCMD(String cmdInline, {String? database}) =>
       _psqlCMD(cmdInline, database);
 
   Future<String?> _psqlCMD(String cmd, String? database) async {
-    // Checked: it goes into a shell script.
     var db = database != null
         ? _checkDatabaseName(database, 'database')
         : config.pgDatabase;
 
-    cmd = cmd.replaceAll(r'`', r'\`');
-
-    var cmdQuoted = !cmd.contains('"') ? '"$cmd"' : "'$cmd'";
-
-    if (!cmd.contains('"')) {
-      cmdQuoted = '"$cmd"';
-    } else if (!cmd.contains("'")) {
-      cmdQuoted = "'$cmd'";
-    } else {
-      var cmd2 = cmd.replaceAll('"', '\\"');
-      cmdQuoted = '"$cmd2"';
-    }
-
-    // The same connection as `_psqlShellArgs` (host, port, and the
-    // password from the container's environment, not in the script).
-    // The host is a path or an IP without quotes (see `_connectionHost`).
-    var script = '''#!/bin/bash
-export PGPASSWORD="\$POSTGRES_PASSWORD";
-psql -h '${config._connectionHost}' -p ${config.serverPort} -U ${config.pgUser} -d $db -c $cmdQuoted
-''';
-
-    var process = await execShell(script);
+    // The same connection as [_psqlExec] (see [_psqlShellArgs]). Every
+    // value, [cmd] included, is a separate argument, never part of a shell
+    // script: nothing in them is interpreted by a shell.
+    var process = await exec('sh', [..._psqlShellArgs(db), '-c', cmd]);
     if (process == null) return null;
 
     var stdout = await process.waitStdout(desiredExitCode: 0);
@@ -800,13 +807,8 @@ class MySQLContainerConfig extends DockerContainerConfig<MySQLContainer> {
                 !l.contains('port: 0'));
           },
         ) {
-    if (dbUser.trim().isEmpty) {
-      throw ArgumentError('Invalid dbUser: $dbUser');
-    }
-
-    if (dbName.trim().isEmpty) {
-      throw ArgumentError('Invalid dbName: $dbName');
-    }
+    _checkConfigName(dbUser, 'dbUser');
+    _checkConfigName(dbName, 'dbName');
 
     if (dbPassword.isEmpty) {
       throw ArgumentError('Invalid dbPassword: $dbPassword');
@@ -907,9 +909,13 @@ class MySQLContainerConfig extends DockerContainerConfig<MySQLContainer> {
           '${dockerContainer.name}');
     }
 
+    // Checked again (the fields can change after the constructor checked
+    // them): they go into SQL.
+    var db = _checkConfigName(dbName, 'dbName');
+    var user = _checkConfigName(dbUser, 'dbUser');
     var cmd =
-        " GRANT ALL PRIVILEGES ON `$dbName`.* TO '$dbUser'@'%' WITH GRANT OPTION ;"
-        " GRANT ALL ON *.* TO '$dbUser'@'%' WITH GRANT OPTION ;"
+        " GRANT ALL PRIVILEGES ON `$db`.* TO '$user'@'%' WITH GRANT OPTION ;"
+        " GRANT ALL ON *.* TO '$user'@'%' WITH GRANT OPTION ;"
         " FLUSH PRIVILEGES ;";
 
     await dockerContainer.mysqlCMD(cmd);
@@ -1066,40 +1072,32 @@ class MySQLContainer extends DockerContainer {
   /// Runs in [database] (see [databaseNamePattern]), or the [config]
   /// database by default.
   ///
-  /// Calls [execShell] executing `mysql` client inside the container.
+  /// Runs `mysql -e` (as `root`) inside the container, with [cmdInline]
+  /// passed as is.
   Future<String?> mysqlCMD(String cmdInline, {String? database}) =>
       _mysqlCMD(cmdInline, database);
 
   Future<String?> _mysqlCMD(String cmd, String? database) async {
-    // Checked: it goes into a shell script.
     var db = database != null
         ? _checkDatabaseName(database, 'database')
         : config.dbName;
 
-    cmd = cmd.replaceAll(r'`', r'\`');
-
-    var cmdQuoted = !cmd.contains('"') ? '"$cmd"' : "'$cmd'";
-
-    if (!cmd.contains('"')) {
-      cmdQuoted = '"$cmd"';
-    } else if (!cmd.contains("'")) {
-      cmdQuoted = "'$cmd'";
-    } else {
-      var cmd2 = cmd.replaceAll('"', '\\"');
-      cmdQuoted = '"$cmd2"';
-    }
-
-    // The same connection as `_mysqlExec`: the socket of the settings, and
-    // the password from the container's environment (not in the script).
+    // The same connection as [_mysqlExec]: the socket of the settings, and
+    // the password from the container's environment (not in the command
+    // line). Every value, [cmd] included, is a separate argument, never
+    // part of a shell script: nothing in them is interpreted by a shell.
     var socket = config._socket;
-    var socketArg = socket.isNotEmpty ? "--socket='$socket' " : '';
-
-    var script = '''#!/bin/bash
-export MYSQL_PWD="\$MYSQL_ROOT_PASSWORD";
-/usr/bin/mysql $socketArg-D $db -e $cmdQuoted
-''';
-
-    var process = await execShell(script);
+    var process = await exec('sh', [
+      '-c',
+      r'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" exec mysql "$@"',
+      'mysql',
+      '-uroot',
+      if (socket.isNotEmpty) '--socket=$socket',
+      '-D',
+      db,
+      '-e',
+      cmd,
+    ]);
     if (process == null) return null;
 
     var stdout = await process.waitStdout(desiredExitCode: 0);

@@ -492,7 +492,9 @@ await postgres.dropDatabase('test_b', force: true);
 ```
 
 `MySQLContainer` has the same methods (no `template`: MySQL has none).
-Database names are letters, digits and `_` (`databaseNamePattern`).
+Database names are letters, digits and `_` (`databaseNamePattern`). Any
+database can be a template, the config's included, as long as nothing else
+is connected to it.
 
 `PostgreSQLContainer` and `MySQLContainer` wait until the server accepts
 connections (`pg_isready`, `mysqladmin ping`) before `run` returns.

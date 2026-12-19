@@ -121,15 +121,20 @@ class DockerRunOptions {
   ///   name is an atomic lock: of several runs starting at the same moment
   ///   (in any process), exactly one starts the container, and the others
   ///   wait until it runs and attach to it.
-  /// - The container runs detached (`docker run -d`); every runner, the one
-  ///   that started it included, follows its logs. A runner attached to an
-  ///   already running container keeps none of its past output: without
-  ///   output ready functions, it follows the logs from attach time and is
-  ///   ready at once; with them, they're checked against a snapshot of the
-  ///   logs so far, and if not ready yet it follows the logs since the
-  ///   container started until they are. It also waits for the Docker
-  ///   healthcheck, if any. The database configs check readiness
-  ///   themselves too (`pg_isready`, `mysqladmin ping`).
+  /// - The runner that starts the container follows the `docker run`
+  ///   (attached from before the start, so a container that crashes at
+  ///   once keeps its output and exit code, even with `--rm`), which
+  ///   doesn't forward its signals to the container (`--sig-proxy=false`):
+  ///   the container outlives it. Every other runner follows its logs. A
+  ///   runner attached to an already running container keeps none of its
+  ///   past output: without output ready functions, it follows the logs
+  ///   from attach time and is ready at once; with them, they're checked
+  ///   against a snapshot of the logs of the container's current run, and
+  ///   if not ready yet it keeps that snapshot and follows the lines after
+  ///   it until they are (each line passed once to the ready functions).
+  ///   It also waits for the Docker healthcheck, if any. The database
+  ///   configs check readiness themselves too (`pg_isready`,
+  ///   `mysqladmin ping`).
   /// - A shared runner's exit code is the container's; a released runner
   ///   reports none (`waitExit()` returns `null`).
   /// - A `docker run` failing for any reason other than the name being in

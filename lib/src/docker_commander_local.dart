@@ -492,7 +492,7 @@ class DockerHostLocal extends DockerHost {
   /// name must be, while still `created` (created but never started),
   /// before a run that didn't create it removes it.
   ///
-  /// `docker run -d` creates and starts the container in one command, so a
+  /// `docker run` creates and starts the container in one command, so a
   /// container stays `created` only for a moment, unless the process that
   /// ran it was killed in between. Without this, such a leftover would
   /// block every later run until [sharedContainerWaitTimeout].
@@ -549,7 +549,9 @@ class DockerHostLocal extends DockerHost {
     var imageResolved = DockerHost.resolveImage(image, version);
 
     Future<DockerRunner> attach(String containerId,
-            {required bool isReused, bool restarted = false}) =>
+            {required bool isReused,
+            bool restarted = false,
+            _ContainerFollow? follow}) =>
         _attachRunner(
             instanceID,
             name,
@@ -564,7 +566,8 @@ class DockerHostLocal extends DockerHost {
             isReused: isReused,
             restarted: restarted,
             hasReadyFunction: hasReadyFunction,
-            replayStartupOutputOnAttach: replayStartupOutputOnAttach);
+            replayStartupOutputOnAttach: replayStartupOutputOnAttach,
+            follow: follow);
 
     var deadline = DateTime.now().add(sharedContainerWaitTimeout);
     var retry = 0;
@@ -601,16 +604,28 @@ class DockerHostLocal extends DockerHost {
 
       if (state == null) {
         // Throws on any failure other than losing the race for the name:
-        var containerId = await _startSharedContainer(
+        var started = await _startSharedContainer(
             image, version, imageArgs, name, runOptions);
 
-        if (containerId != null) {
+        if (started != null) {
+          var (containerId, runProcess) = started;
+
+          // The runner follows the `docker run` that started it (see
+          // [_startSharedContainer]), plus a `docker wait` for the exit
+          // code, as an attached runner does. If the container is already
+          // gone (`--rm`), `docker wait` fails, and the exit code is the
+          // `docker run`'s, which is the container's.
+          var follow = (
+            runProcess,
+            await DockerRunnerLocal._startContainerWait(this, containerId, name)
+          );
+
           var stopWhenProcessExits = runOptions.stopWhenProcessExits;
           if (stopWhenProcessExits != null) {
             await spawnContainerReaper(
                 dockerBinaryPath!, stopWhenProcessExits, containerId);
           }
-          return attach(containerId, isReused: false);
+          return attach(containerId, isReused: false, follow: follow);
         }
         // Another run took the name first: inspect it again below.
       } else {
@@ -824,14 +839,35 @@ class DockerHostLocal extends DockerHost {
     }
   }
 
-  /// Starts the shared container [name] detached (`docker run -d`).
+  /// Starts the shared container [name] with a `docker run` attached to its
+  /// output (not `-d`), whose process the run that started it then follows
+  /// (see [_runShared]).
   ///
-  /// Returns its container ID, or `null` if another run took the name
-  /// first (see [DockerRunOptions.reuse]). Throws a [StateError] with
-  /// Docker's error for any other failure, after removing the container
-  /// this run created, if any. Used by [_runShared].
-  Future<String?> _startSharedContainer(String image, String? version,
-      List<String>? imageArgs, String name, DockerRunOptions runOptions) async {
+  /// Attached from before the start: a container that crashes at once
+  /// keeps its output and exit code, even with `--rm`. Detached, its
+  /// output would have to be read with `docker logs` after the start,
+  /// which Docker refuses once the container is being removed.
+  ///
+  /// - `--sig-proxy=false`: Docker doesn't forward the signals of the
+  ///   `docker run` process to the container, which is shared: the
+  ///   process ignores `SIGTERM` and `SIGINT` then (a release kills it
+  ///   with `SIGKILL`, see [_releaseRunner]), and the container outlives
+  ///   it, as it would a detached one. If this process ends without a
+  ///   release, the `docker run` ends when the container does, or at its
+  ///   next output (its pipe closed).
+  /// - `--quiet`: no image pull progress in the container's output.
+  ///
+  /// Returns the container ID and the `docker run` process once the
+  /// container started (or already ran), or `null` if another run took
+  /// the name first (see [DockerRunOptions.reuse]). Throws a [StateError]
+  /// with Docker's error for any other failure, after removing the
+  /// container this run created, if any. Used by [_runShared].
+  Future<(String, Process)?> _startSharedContainer(
+      String image,
+      String? version,
+      List<String>? imageArgs,
+      String name,
+      DockerRunOptions runOptions) async {
     var containerInfos =
         buildContainerArgsWithOptions('run', image, version, name, runOptions,
             // Docker writes the ID when it creates the container, even if
@@ -839,10 +875,7 @@ class DockerHostLocal extends DockerHost {
             addCIDFile: true);
 
     var cmdArgs = containerInfos.args!;
-    // Detached: the container doesn't depend on a `docker run` process
-    // of the run that started it (whose signals Docker would forward to
-    // the container). Every runner follows its logs instead.
-    cmdArgs.insert(1, '-d');
+    cmdArgs.insertAll(1, ['--sig-proxy=false', '--quiet']);
 
     if (imageArgs != null) {
       cmdArgs.addAll(imageArgs);
@@ -852,26 +885,49 @@ class DockerHostLocal extends DockerHost {
 
     var idFile = containerInfos.idFile!;
 
-    try {
-      var result = await Process.run(dockerBinaryPath!, cmdArgs);
+    var process = await Process.start(dockerBinaryPath!, cmdArgs);
 
-      if (result.exitCode == 0) {
-        // `docker run -d` prints the ID as its last line of output:
-        var stdoutLines = '${result.stdout}'
-            .split('\n')
-            .map((l) => l.trim())
-            .where((l) => l.isNotEmpty);
-        var id = _readContainerIDFile(idFile) ??
-            stdoutLines.lastOrNull ??
-            (await _inspectSharedContainer(name))?.id;
-        if (id == null || id.isEmpty) {
-          throw StateError(
-              "Started shared container `$name`, but can't resolve its ID");
+    int? exitCode;
+    var exited = process.exitCode.then((c) => exitCode = c);
+
+    try {
+      // Until the container started, or `docker run` exited. Its output
+      // isn't read meanwhile: it waits in the pipes for the runner.
+      var retry = 0;
+      while (exitCode == null) {
+        var id = _readContainerIDFile(idFile);
+        // A whole ID (the file could be read while being written):
+        if (id != null && id.length == 64 && await _wasStarted(id) == true) {
+          return (id, process);
         }
-        return id;
+
+        ++retry;
+        await Future.any([
+          exited,
+          Future.delayed(Duration(milliseconds: Math.min(500, 20 * retry))),
+        ]);
       }
 
-      var stderr = '${result.stderr}'.trim();
+      var id = _readContainerIDFile(idFile);
+
+      // Exited before seen started. If the container ran (and already
+      // exited), the exit code is the container's: the runner reports it,
+      // with its output. If it was never started, it's Docker's failure to
+      // start it (125, or 126/127 for a command that can't run), and the
+      // container is left `created`. If it's already gone (`--rm`), only
+      // the exit code tells: 125 is Docker's own failure, any other the
+      // container's (a container exiting with 125 itself reads as a
+      // failure).
+      var started = id != null ? await _wasStarted(id) : false;
+      if (started ?? exitCode != 125) {
+        return (id!, process);
+      }
+
+      // Exited: its pipes are at their end.
+      var stderrFuture =
+          process.stderr.transform(systemEncoding.decoder).join();
+      await process.stdout.drain<void>();
+      var stderr = (await stderrFuture).trim();
 
       // Lost the race for the name: the only failure that means another
       // run is starting this container. Docker reserves the name when
@@ -885,13 +941,17 @@ class DockerHostLocal extends DockerHost {
       // may have been created but not started (e.g. a host port already
       // allocated: exit code 125, state `created`), which would block
       // later runs: removed by the ID this run got, never by name.
-      var createdId = _readContainerIDFile(idFile);
-      if (createdId != null) {
-        await DockerCMD.removeContainer(this, createdId, force: true);
+      if (id != null) {
+        await DockerCMD.removeContainer(this, id, force: true);
       }
 
       throw StateError('Error running shared container `$name` '
-          '(exit code: ${result.exitCode}): $stderr');
+          '(exit code: $exitCode): $stderr');
+    } catch (_) {
+      // Not left running when this run gives up on it (`SIGKILL`: it
+      // ignores `SIGTERM`, see above). Already exited, if it failed.
+      process.kill(ProcessSignal.sigkill);
+      rethrow;
     } finally {
       try {
         if (idFile.existsSync()) idFile.deleteSync();
@@ -899,10 +959,28 @@ class DockerHostLocal extends DockerHost {
     }
   }
 
+  /// Returns `true` if the container [containerId] was ever started (its
+  /// `State.StartedAt`, kept after it exits, isn't Docker's zero time),
+  /// `false` if not (yet), or `null` if it can't be inspected (already
+  /// removed). Used by [_startSharedContainer].
+  Future<bool?> _wasStarted(String containerId) async {
+    var result = await Process.run(dockerBinaryPath!, [
+      'container',
+      'inspect',
+      '--format',
+      '{{.State.StartedAt}}',
+      containerId,
+    ]);
+    if (result.exitCode != 0) return null;
+    var startedAt = '${result.stdout}'.trim();
+    return startedAt.isNotEmpty && !startedAt.startsWith('0001-');
+  }
+
   /// Returns the container ID in the cidfile [idFile] (`docker run
   /// --cidfile`), or `null` if it doesn't exist (yet) or is empty.
-  /// Unlike [_getContainerID] it doesn't wait for the file: used after the
-  /// `docker run` exited, by [_startSharedContainer].
+  /// Unlike [_getContainerID] it doesn't wait for the file: polled by
+  /// [_startSharedContainer] while its `docker run` runs, and read once
+  /// it exited.
   static String? _readContainerIDFile(File idFile) {
     try {
       if (!idFile.existsSync()) return null;
@@ -1005,9 +1083,13 @@ class DockerHostLocal extends DockerHost {
   /// - [restarted]: this run started the stopped container again
   ///   (`docker start`, see [_runShared]); [isReused] is then `false`.
   /// - [replayStartupOutputOnAttach]: see [run].
+  /// - [follow]: for the run that started the container, its `docker run`
+  ///   (see [_startSharedContainer]) and `docker wait`; otherwise they're
+  ///   started here (see [_followContainer]).
   ///
-  /// The run that started the container follows its logs from the start
-  /// (from its last start, if [restarted]), and waits for its output to be
+  /// The run that started the container follows its `docker run` (see
+  /// [_startSharedContainer]), or, if [restarted], its logs since its last
+  /// start (see [_currentRunLogsAfter]), and waits for its output to be
   /// ready as a plain [run] does.
   ///
   /// A run that attaches to a container already running doesn't keep its
@@ -1017,14 +1099,14 @@ class DockerHostLocal extends DockerHost {
   /// - Without ready functions ([hasReadyFunction] `false`): it follows the
   ///   logs from now on only (`--tail 0`) and is ready at once.
   /// - With ready functions: they are first checked against a one-shot
-  ///   snapshot of the logs since the container started (see
-  ///   [_isReadyInLogsSnapshot]), which is then dropped. If ready there,
+  ///   snapshot of the logs of the container's current run (see
+  ///   [_readLogsSnapshot]). If ready there, the snapshot is dropped, and
   ///   it follows from now on only (`--tail 0`), ready at once. Otherwise
   ///   the container is still starting (the run that started it may still
-  ///   be waiting for its ready output): it follows the logs since the
-  ///   container started (`--since <State.StartedAt>`, only the startup
-  ///   output so far, and no gap between the snapshot and the follow), and
-  ///   is ready when its ready functions say so, as a plain [run].
+  ///   be waiting for its ready output): the runner keeps the snapshot's
+  ///   output and follows the lines after its last one (no gap, and no
+  ///   line passed twice to the ready functions), and is ready when its
+  ///   ready functions say so, as a plain [run].
   ///
   /// A Docker healthcheck, if any, is also waited on (see [_runShared]),
   /// and the database configs check connections in their
@@ -1043,43 +1125,53 @@ class DockerHostLocal extends DockerHost {
       {required bool isReused,
       required bool restarted,
       required bool hasReadyFunction,
-      required bool replayStartupOutputOnAttach}) async {
-    // For an attached run: follow from now on only (`--tail 0`), or since
-    // the container started (`--since`), see above.
+      required bool replayStartupOutputOnAttach,
+      _ContainerFollow? follow}) async {
+    // For an attached run: follow from now on only (`--tail 0`), or the
+    // lines after a timestamp (`--since`), see above.
     var followFromNow = false;
-    String? followSince;
+    String? followAfter;
+    // A snapshot of the logs read to its end without being ready: the
+    // runner takes it over and follows the lines after it.
+    _LogsSnapshot? notReadySnapshot;
 
-    if (restarted) {
+    if (follow != null) {
+      // The `docker run` that started the container, attached to its whole
+      // output (see [_startSharedContainer]).
+    } else if (restarted) {
       // Started again by this run (`docker start`): its log still holds
       // the output of its previous run(s), whose ready lines must not make
-      // this runner ready before the new start is. Only the output since
-      // this start is followed (or the whole log, if the inspect fails).
-      followSince = await _containerStartedAt(containerId);
+      // this runner ready before the new start is. Only the output of this
+      // run is followed (or the whole log, if the inspect fails).
+      followAfter = await _currentRunLogsAfter(containerId);
     } else if (isReused && replayStartupOutputOnAttach) {
       // The caller checks readiness itself (a remote client, see [run]):
       // the startup output is replayed for its ready functions, and this
       // runner, with none of its own, is ready at once.
-      followSince = await _containerStartedAt(containerId);
+      followAfter = await _currentRunLogsAfter(containerId);
       outputReadyType = OutputReadyType.startsReady;
     } else if (isReused) {
       if (!hasReadyFunction) {
         followFromNow = true;
       } else {
-        var startedAt = await _containerStartedAt(containerId);
-        var ready = await _isReadyInLogsSnapshot(
+        // Without the end of a previous run (never restarted, or the
+        // inspect failed), the whole log: still correct, only more to read.
+        var snapshot = await _readLogsSnapshot(
             containerId,
-            startedAt,
+            await _currentRunLogsAfter(containerId),
             outputAsLines,
             outputLimit,
             stdoutReadyFunction,
             stderrReadyFunction,
             outputReadyType);
-        if (ready) {
+        if (snapshot.ready) {
           followFromNow = true;
         } else {
-          // Without a start time (inspect failed), the whole log: still
-          // correct, only more to read.
-          followSince = startedAt;
+          // Still starting (the run that started it may still be waiting
+          // for its ready output): only the lines after the snapshot, so
+          // the ready functions see each line once.
+          notReadySnapshot = snapshot;
+          followAfter = snapshot.lastTimestamp;
         }
       }
 
@@ -1090,24 +1182,9 @@ class DockerHostLocal extends DockerHost {
       }
     }
 
-    // Before following the logs: a container that exits at once (and,
-    // with `--rm`, is removed) is then already waited on, so its exit code
-    // is known (see [DockerRunnerLocal._resolveExitCode]). Started later
-    // (after looking the ID up by name), it could find no container.
-    var containerWait = await DockerRunnerLocal._startContainerWait(
-        this, containerId, containerName);
-
-    var cmdArgs = [
-      'logs',
-      '--follow',
-      if (followFromNow) ...['--tail', '0'],
-      if (followSince != null) ...['--since', followSince],
-      // By ID: the name may already belong to another container.
-      containerId,
-    ];
-    _log.info('attach[CMD]>\t$dockerBinaryPath ${cmdArgs.join(' ')}');
-
-    var process = await Process.start(dockerBinaryPath!, cmdArgs);
+    var (process, containerWait) = follow ??
+        await _followContainer(containerId, containerName,
+            fromNow: followFromNow, after: followAfter);
 
     var containerNetwork = runOptions.networkName;
 
@@ -1128,7 +1205,8 @@ class DockerHostLocal extends DockerHost {
         outputReadyType,
         isReused: isReused,
         isShared: true,
-        containerId: containerId);
+        containerId: containerId,
+        initialOutputStreams: notReadySnapshot?.outputStreams);
 
     runner._setContainerWait(containerWait);
 
@@ -1150,6 +1228,49 @@ class DockerHostLocal extends DockerHost {
     return runner;
   }
 
+  /// Starts following the container [containerId] (named [containerName])
+  /// for a shared runner, by ID (the name may already belong to another
+  /// container):
+  /// 1. `docker wait` (see [DockerRunnerLocal._startContainerWait]), first:
+  ///    a container that exits at once (and, with `--rm`, is removed) is
+  ///    then already waited on, so its exit code is known.
+  /// 2. `docker logs --follow`: the whole log; from now on only with
+  ///    [fromNow] (`--tail 0`); or only the lines after the timestamp
+  ///    [after] (a key of [_dockerLogTimestampKey]), read with
+  ///    `--timestamps` and stripped of them (see
+  ///    [_LogTimestampsStrippedProcess]), since Docker's `--since` also
+  ///    keeps the lines at that timestamp.
+  ///
+  /// Used by [_attachRunner] (the run that started the container follows
+  /// its `docker run` instead, see [_startSharedContainer]).
+  Future<_ContainerFollow> _followContainer(
+      String containerId, String containerName,
+      {bool fromNow = false, String? after}) async {
+    var containerWait = await DockerRunnerLocal._startContainerWait(
+        this, containerId, containerName);
+
+    var cmdArgs = [
+      'logs',
+      '--follow',
+      if (fromNow) ...['--tail', '0'],
+      if (after != null) ...['--timestamps', '--since', after],
+      containerId,
+    ];
+    _log.info('attach[CMD]>\t$dockerBinaryPath ${cmdArgs.join(' ')}');
+
+    try {
+      var process = await Process.start(dockerBinaryPath!, cmdArgs);
+      return (
+        after != null ? _LogTimestampsStrippedProcess(process, after) : process,
+        containerWait
+      );
+    } catch (_) {
+      // Not left waiting for a container no runner follows:
+      containerWait?.$1.kill();
+      rethrow;
+    }
+  }
+
   /// Releases the shared [runner] (see [DockerRunner.release]): stops
   /// following its logs, and forgets it, so [getRunnerByName] and [exec]
   /// use another runner of the same container, or the Docker daemon.
@@ -1167,7 +1288,10 @@ class DockerHostLocal extends DockerHost {
     // Before killing its processes: their exit must read as a release, not
     // as the container's exit.
     runner._released = true;
-    runner.process.kill();
+    // `SIGKILL`: the `docker run` followed by the runner that started the
+    // container ignores `SIGTERM` (see [_startSharedContainer]). It holds
+    // nothing to clean up, nor does `docker logs`.
+    runner.process.kill(ProcessSignal.sigkill);
     runner._containerWaitProcess?.kill();
 
     _log.info('Runner released: $runner');
@@ -1182,28 +1306,49 @@ class DockerHostLocal extends DockerHost {
   static String _logArgs(List<String> args) =>
       DockerHost.redactSecretArgs(args).join(' ');
 
-  /// Returns the `State.StartedAt` of the container [containerId], as
-  /// Docker gives it (RFC 3339, accepted by `docker logs --since`), or
-  /// `null` if it can't be inspected. Used by [_attachRunner].
-  Future<String?> _containerStartedAt(String containerId) async {
+  /// Returns the timestamp (a key of [_dockerLogTimestampKey]) after which
+  /// the log lines of the container [containerId] belong to its current
+  /// run, or `null` if they all do (or it can't be inspected).
+  ///
+  /// A container started again (`docker start`, or by its restart policy)
+  /// keeps the log of its previous runs. Its `State.FinishedAt` is when the
+  /// previous run ended: the lines of that run are timestamped before it,
+  /// and those of the current run after it, as the current run started
+  /// later. Never restarted, it's Docker's zero time (`0001-01-01...`):
+  /// the whole log is the current run's.
+  ///
+  /// Not `State.StartedAt`: the first lines of a run can be timestamped a
+  /// moment before it (Docker records it after the process started), so a
+  /// ready line printed at once would be cut off, and wait forever.
+  ///
+  /// Used by [_attachRunner].
+  Future<String?> _currentRunLogsAfter(String containerId) async {
     var result = await Process.run(dockerBinaryPath!, [
       'container',
       'inspect',
       '--format',
-      '{{.State.StartedAt}}',
+      '{{.State.FinishedAt}}',
       containerId,
     ]);
     if (result.exitCode != 0) return null;
-    var startedAt = '${result.stdout}'.trim();
-    return startedAt.isNotEmpty ? startedAt : null;
+    var finishedAt = '${result.stdout}'.trim();
+    // Docker's zero time: never stopped.
+    if (finishedAt.startsWith('0001-')) return null;
+    return _dockerLogTimestampKey(finishedAt);
   }
 
-  /// Returns `true` if the ready functions accept the output of the
-  /// container [containerId] so far: a one-shot `docker logs` (since
-  /// [since], its start time, if given, without `--follow`), streamed into
-  /// throwaway [OutputStream]s built like a runner's (same functions, line
-  /// mode and limit), so a function that looks at the stream's previous
-  /// data (like PostgreSQL's) works as on a followed log.
+  /// Checks the ready functions against the output of the container
+  /// [containerId] so far: a one-shot `docker logs --timestamps` (of the
+  /// lines after [after], see [_currentRunLogsAfter], without `--follow`),
+  /// streamed into [OutputStream]s built like a runner's (same functions,
+  /// line mode and limit), so a function that looks at the stream's
+  /// previous data (like PostgreSQL's) works as on a followed log.
+  ///
+  /// If ready, the streams are dropped: nothing of the past output stays
+  /// in memory. If not (the log was read to its end), the result holds the
+  /// streams and the timestamp of the last line read, so the runner goes on
+  /// from there (see [_LogsSnapshot]): its ready functions never see a line
+  /// twice (a function counting lines would count them twice).
   ///
   /// Bounded in memory and time:
   /// - The log is streamed in chunks, as a runner reads it, never loaded
@@ -1216,25 +1361,35 @@ class DockerHostLocal extends DockerHost {
   ///   `log_statement=all`) is read only up to them, not to its end. A
   ///   `--tail` would be the wrong bound: it keeps the end and drops them.
   ///
-  /// The streams are dropped afterwards: nothing of the past output stays
-  /// in memory.
-  ///
   /// Used by [_attachRunner] for a run attaching to a shared container.
-  Future<bool> _isReadyInLogsSnapshot(
+  Future<_LogsSnapshot> _readLogsSnapshot(
       String containerId,
-      String? since,
+      String? after,
       bool outputAsLines,
       int? outputLimit,
       OutputReadyFunction stdoutReadyFunction,
       OutputReadyFunction stderrReadyFunction,
       OutputReadyType outputReadyType) async {
-    if (outputReadyType == OutputReadyType.startsReady) return true;
+    if (outputReadyType == OutputReadyType.startsReady) {
+      return _LogsSnapshot.ready();
+    }
 
     var process = await Process.start(dockerBinaryPath!, [
       'logs',
-      if (since != null) ...['--since', since],
+      '--timestamps',
+      // Docker's `--since` keeps the lines at [after] too: dropped below.
+      if (after != null) ...['--since', after],
       containerId,
     ]);
+
+    // The latest timestamp read, on either stream (both come from the same
+    // log): the runner follows the lines after it.
+    var lastTimestamp = after;
+    void onTimestamp(String key) {
+      if (lastTimestamp == null || key.compareTo(lastTimestamp!) > 0) {
+        lastTimestamp = key;
+      }
+    }
 
     var anyReadyCompleter = Completer<bool>();
     var subscriptions = <StreamSubscription>[];
@@ -1254,8 +1409,11 @@ class DockerHostLocal extends DockerHost {
     // [outputReadyType]): reading stops there.
     var readyFound = Completer<void>();
 
-    OutputStream feed(OutputStreamType type, Stream<List<int>> output,
+    OutputStream feed(OutputStreamType type, Stream<List<int>> timestamped,
         OutputReadyFunction readyFunction) {
+      var output = _stripDockerLogTimestamps(timestamped,
+          after: after, onTimestamp: onTimestamp);
+
       var done = Completer<void>();
       outputsDone.add(done.future);
       void onDone() {
@@ -1299,14 +1457,19 @@ class DockerHostLocal extends DockerHost {
     for (var s in subscriptions) {
       await s.cancel();
     }
-    stdout.dispose();
-    stderr.dispose();
 
     // Reaps the process. Its exit code doesn't matter: a failed
     // `docker logs` (e.g. the container gone) has no ready output.
     await process.exitCode;
 
-    return ready;
+    if (ready) {
+      stdout.dispose();
+      stderr.dispose();
+      return _LogsSnapshot.ready();
+    }
+
+    // Read to its end, not ready: the runner takes the streams over.
+    return _LogsSnapshot.notReady((stdout, stderr), lastTimestamp);
   }
 
   /// A hash of what defines a reusable container: [image], [version],
@@ -1789,7 +1952,8 @@ class DockerRunnerLocal extends DockerProcessLocal implements DockerRunner {
       OutputReadyType outputReadyType,
       {this.isReused = false,
       this.isShared = false,
-      String? containerId})
+      String? containerId,
+      super.initialOutputStreams})
       : _id = containerId,
         super(
             dockerHost,
@@ -1970,6 +2134,13 @@ class DockerProcessLocal extends DockerProcess {
   final OutputReadyFunction _stderrReadyFunction;
   final OutputReadyType _outputReadyType;
 
+  /// The STDOUT and STDERR [OutputStream]s to take over, already holding
+  /// output read before [process] (with the same ready functions, line
+  /// mode and limit), which [process]'s output then continues: a shared
+  /// runner that attached to a container still starting (see
+  /// [DockerHostLocal._readLogsSnapshot]). `null` for new streams.
+  final (OutputStream, OutputStream)? _initialOutputStreams;
+
   DockerProcessLocal(
       DockerHostLocal dockerHost,
       int instanceID,
@@ -1979,8 +2150,10 @@ class DockerProcessLocal extends DockerProcess {
       this._outputLimit,
       this._stdoutReadyFunction,
       this._stderrReadyFunction,
-      this._outputReadyType)
-      : super(dockerHost, instanceID, containerName);
+      this._outputReadyType,
+      {(OutputStream, OutputStream)? initialOutputStreams})
+      : _initialOutputStreams = initialOutputStreams,
+        super(dockerHost, instanceID, containerName);
 
   @override
   DockerHostLocal get dockerHost => super.dockerHost as DockerHostLocal;
@@ -2003,9 +2176,11 @@ class DockerProcessLocal extends DockerProcess {
     var anyOutputReadyCompleter = Completer<bool>();
 
     setupStdout(_buildOutputStream(OutputStreamType.stdout, process.stdout,
-        _stdoutReadyFunction, anyOutputReadyCompleter));
+        _stdoutReadyFunction, anyOutputReadyCompleter,
+        initial: _initialOutputStreams?.$1));
     setupStderr(_buildOutputStream(OutputStreamType.stderr, process.stderr,
-        _stderrReadyFunction, anyOutputReadyCompleter));
+        _stderrReadyFunction, anyOutputReadyCompleter,
+        initial: _initialOutputStreams?.$2));
     setupOutputReadyType(_outputReadyType);
 
     return true;
@@ -2048,11 +2223,15 @@ class DockerProcessLocal extends DockerProcess {
     dockerHost._notifyProcessExited(this);
   }
 
+  /// Builds the [OutputStream] fed by [output], or feeds [initial] (see
+  /// [_initialOutputStreams]), which keeps its own any-output-ready
+  /// completer (shared with the other initial stream).
   OutputStream _buildOutputStream(
       OutputStreamType outputStreamType,
       Stream<List<int>> output,
       OutputReadyFunction outputReadyFunction,
-      Completer<bool> anyOutputReadyCompleter) {
+      Completer<bool> anyOutputReadyCompleter,
+      {OutputStream? initial}) {
     var done = Completer<void>();
     _outputsDone.add(done);
     void onDone() {
@@ -2060,14 +2239,15 @@ class DockerProcessLocal extends DockerProcess {
     }
 
     if (outputAsLines!) {
-      var outputStream = OutputStream<String>(
-        outputStreamType,
-        systemEncoding,
-        true,
-        _outputLimit ?? 1000,
-        outputReadyFunction,
-        anyOutputReadyCompleter,
-      );
+      var outputStream = initial as OutputStream<String>? ??
+          OutputStream<String>(
+            outputStreamType,
+            systemEncoding,
+            true,
+            _outputLimit ?? 1000,
+            outputReadyFunction,
+            anyOutputReadyCompleter,
+          );
 
       var listenSubscription = output
           .transform(systemEncoding.decoder)
@@ -2083,14 +2263,15 @@ class DockerProcessLocal extends DockerProcess {
 
       return outputStream;
     } else {
-      var outputStream = OutputStream<int>(
-        outputStreamType,
-        systemEncoding,
-        false,
-        _outputLimit ?? 1024 * 128,
-        outputReadyFunction,
-        anyOutputReadyCompleter,
-      );
+      var outputStream = initial as OutputStream<int>? ??
+          OutputStream<int>(
+            outputStreamType,
+            systemEncoding,
+            false,
+            _outputLimit ?? 1024 * 128,
+            outputReadyFunction,
+            anyOutputReadyCompleter,
+          );
 
       var listenSubscription =
           output.listen((b) => outputStream.addAll(b), onDone: onDone);
@@ -2281,4 +2462,154 @@ class _SharedContainerState {
       required this.configHash,
       required this.autoRemove,
       required this.createdAt});
+}
+
+/// The processes that follow a shared container for a runner: the one
+/// whose output the runner reads (a `docker logs --follow`, see
+/// [DockerHostLocal._followContainer], or the `docker run` that started
+/// it, see [DockerHostLocal._startSharedContainer]), and its `docker wait`
+/// (see [DockerRunnerLocal._startContainerWait]), `null` if that one
+/// couldn't be started.
+typedef _ContainerFollow = (
+  Process output,
+  (Process, Future<String>)? containerWait
+);
+
+/// The result of [DockerHostLocal._readLogsSnapshot].
+class _LogsSnapshot {
+  /// `true` if the ready functions accepted the logs read.
+  final bool ready;
+
+  /// When not [ready]: the output streams the logs were read into, with
+  /// their ready functions already called on every line read. The runner
+  /// takes them over (see [DockerProcessLocal]), so it keeps that output
+  /// (bounded by its limit) for functions that look back at it, and never
+  /// passes those lines to the functions again.
+  final (OutputStream, OutputStream)? outputStreams;
+
+  /// When not [ready]: the timestamp (a key of [_dockerLogTimestampKey])
+  /// of the last line read, or of the start of the logs read if none: the
+  /// runner follows only the lines after it (see
+  /// [DockerHostLocal._followContainer]). `null` to follow the whole log
+  /// (nothing read, and no start time).
+  final String? lastTimestamp;
+
+  _LogsSnapshot.ready()
+      : ready = true,
+        outputStreams = null,
+        lastTimestamp = null;
+
+  _LogsSnapshot.notReady(this.outputStreams, this.lastTimestamp)
+      : ready = false;
+}
+
+/// Matches a Docker log timestamp: RFC 3339 in UTC, with up to 9 digits of
+/// fraction (`docker logs --timestamps` drops trailing zeros, as does
+/// `docker inspect`). Used by [_dockerLogTimestampKey].
+final RegExp _dockerLogTimestampPattern =
+    RegExp(r'^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))?Z$');
+
+/// Returns the Docker timestamp [timestamp] with its fraction padded to 9
+/// digits, or `null` if it isn't one (see [_dockerLogTimestampPattern]).
+///
+/// Docker trims trailing zeros of the fraction, so its timestamps don't
+/// compare as strings (`.1Z` > `.12Z`); padded, they do, to the
+/// nanosecond (a [DateTime] keeps only microseconds). The key is still a
+/// valid timestamp for `docker logs --since`.
+String? _dockerLogTimestampKey(String timestamp) {
+  var match = _dockerLogTimestampPattern.firstMatch(timestamp);
+  if (match == null) return null;
+  return '${match[1]}.${(match[2] ?? '').padRight(9, '0')}Z';
+}
+
+/// Strips the timestamp of each line of a `docker logs --timestamps`
+/// [output] (`<timestamp> <line>`), and drops the lines timestamped at or
+/// before [after] (a key of [_dockerLogTimestampKey]), if given.
+/// [onTimestamp] receives the key of every line's timestamp.
+///
+/// Works on bytes, by whole lines (buffering a partial one), so it serves
+/// both the line and the byte output modes. A line without a timestamp
+/// passes as is. A log message longer than Docker's 16 KiB buffer is
+/// stored in parts, each with its own timestamp but no line break between
+/// them: only the first part's timestamp is stripped (not a concern for
+/// the startup output that ready functions look at).
+///
+/// Used by [DockerHostLocal._readLogsSnapshot] and
+/// [_LogTimestampsStrippedProcess].
+Stream<List<int>> _stripDockerLogTimestamps(Stream<List<int>> output,
+    {String? after, void Function(String timestampKey)? onTimestamp}) async* {
+  const newline = 10;
+  const space = 32;
+
+  void addLine(List<int> line, List<int> out) {
+    // A timestamp is ~30 bytes: a space further away isn't its end.
+    var spaceIdx = line.indexOf(space);
+    if (spaceIdx > 0 && spaceIdx <= 40) {
+      var key = _dockerLogTimestampKey(String.fromCharCodes(line, 0, spaceIdx));
+      if (key != null) {
+        onTimestamp?.call(key);
+        if (after != null && key.compareTo(after) <= 0) return;
+        out.addAll(line.getRange(spaceIdx + 1, line.length));
+        return;
+      }
+    }
+    out.addAll(line);
+  }
+
+  var pending = <int>[];
+
+  await for (var chunk in output) {
+    pending.addAll(chunk);
+
+    var out = <int>[];
+    var lineStart = 0;
+    while (true) {
+      var lineEnd = pending.indexOf(newline, lineStart);
+      if (lineEnd < 0) break;
+      addLine(pending.sublist(lineStart, lineEnd + 1), out);
+      lineStart = lineEnd + 1;
+    }
+    pending = pending.sublist(lineStart);
+
+    if (out.isNotEmpty) yield out;
+  }
+
+  // A last line without a line break:
+  if (pending.isNotEmpty) {
+    var out = <int>[];
+    addLine(pending, out);
+    if (out.isNotEmpty) yield out;
+  }
+}
+
+/// A `docker logs --follow --timestamps` [Process] whose [stdout] and
+/// [stderr] have the timestamps stripped and the lines at or before
+/// [after] dropped (see [_stripDockerLogTimestamps]): what a runner reads,
+/// as if followed without timestamps from just after [after]. Used by
+/// [DockerHostLocal._followContainer].
+class _LogTimestampsStrippedProcess implements Process {
+  final Process _process;
+
+  @override
+  final Stream<List<int>> stdout;
+
+  @override
+  final Stream<List<int>> stderr;
+
+  _LogTimestampsStrippedProcess(this._process, String after)
+      : stdout = _stripDockerLogTimestamps(_process.stdout, after: after),
+        stderr = _stripDockerLogTimestamps(_process.stderr, after: after);
+
+  @override
+  IOSink get stdin => _process.stdin;
+
+  @override
+  int get pid => _process.pid;
+
+  @override
+  Future<int> get exitCode => _process.exitCode;
+
+  @override
+  bool kill([ProcessSignal signal = ProcessSignal.sigterm]) =>
+      _process.kill(signal);
 }

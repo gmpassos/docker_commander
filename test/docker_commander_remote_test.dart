@@ -56,7 +56,8 @@ Future<void> main() async {
   group('Remote shared runners', () {
     /// The processes (command lines) on this machine following the
     /// container [name] (or [id]): the server's runners (`docker logs
-    /// --follow <id>`), and their `docker wait <id>`.
+    /// --follow <id>`, or, for the one that started it, its `docker run
+    /// --sig-proxy=false ... --name <name>`), and their `docker wait <id>`.
     Future<List<String>> serverRunnerProcesses(String name, String id) async {
       var result = await Process.run('ps', ['-ax', '-o', 'command']);
       return '${result.stdout}'
@@ -64,6 +65,7 @@ Future<void> main() async {
           .where((l) =>
               (l.contains('logs --follow') &&
                   (l.contains(id) || l.contains(name))) ||
+              (l.contains('run --sig-proxy=false') && l.contains(name)) ||
               (l.contains(' wait ') && l.contains(id)))
           .toList();
     }

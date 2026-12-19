@@ -270,7 +270,7 @@ Future<void> main() async {
       var dc = await newCommander();
       var (name, hash) = await sharedIdentity(dc);
 
-      // As if another run's `docker run -d` were still starting it:
+      // As if another run's `docker run` were still starting it:
       await docker([
         'create',
         '--name',
@@ -409,6 +409,95 @@ Future<void> main() async {
       expect(first.isReused, isFalse);
     });
 
+    test('an attached runner sees a ready line printed at once', () async {
+      var dc1 = await newCommander();
+      var dc2 = await newCommander();
+
+      // The ready line is the very first output, printed as the container
+      // starts: it can be timestamped before Docker's `State.StartedAt`.
+      const script = 'echo started; sleep 600';
+      var first = await runAlpineShared(dc1, script: script);
+      expect(first.isReused, isFalse);
+
+      var second = await runAlpineShared(dc2,
+              script: script,
+              ready: (output, data) => '$data'.contains('started'))
+          .timeout(Duration(seconds: 30));
+      expect(second.isReused, isTrue);
+      expect(second.runner.isReady, isTrue);
+    });
+
+    test(
+        'an attached runner passes each startup line once to its ready '
+        'functions', () async {
+      var dc1 = await newCommander();
+      var dc2 = await newCommander();
+
+      const script = 'echo tick-1; sleep 3; echo tick-2; sleep 600';
+
+      // Ready at its first output (`tick-1`): returns before `tick-2`.
+      var first = await runAlpineShared(dc1, script: script);
+      expect(first.isReused, isFalse);
+
+      // A stateful ready function: it records every line it's given.
+      var seen = <String>[];
+      bool ready(OutputStream output, dynamic data) {
+        var lines = data is List ? data : [data];
+        for (var l in lines) {
+          var line = '$l'.trim();
+          if (line.startsWith('tick-')) seen.add(line);
+        }
+        return seen.contains('tick-2');
+      }
+
+      // Attaches before `tick-2`: not ready in the logs so far, so it
+      // follows the lines after them.
+      var second = await runAlpineShared(dc2, script: script, ready: ready)
+          .timeout(Duration(seconds: 30));
+      expect(second.isReused, isTrue);
+      expect(second.runner.isReady, isTrue);
+      expect(seen, equals(['tick-1', 'tick-2']), reason: 'no line twice');
+      // The output read before following is kept:
+      expect(second.stdout!.asString, contains('tick-1'));
+    });
+
+    test(
+        'a shared container that crashes at once (`--rm`) reports its exit '
+        'code and output', () async {
+      var dc = await newCommander();
+
+      for (var i = 0; i < 3; ++i) {
+        var container = await dc.run(
+          'alpine',
+          imageArgs: ['sh', '-c', 'echo boom-$i >&2; exit 7'],
+          options: DockerRunOptions(reuse: true, labels: {testLabel: key}),
+          stdoutReadyFunction: (output, data) => true,
+        );
+        expect(await container!.waitExit(), equals(7), reason: 'run $i');
+        expect(container.stderr!.asString, contains('boom-$i'),
+            reason: 'run $i');
+      }
+    });
+
+    test('a shared container whose command can\'t run reports Docker\'s error',
+        () async {
+      var dc = await newCommander();
+
+      // Created, then never started (exit code 127, state `created`):
+      await expectLater(
+          dc.run(
+            'alpine',
+            imageArgs: ['docker-commander-no-such-command'],
+            options: DockerRunOptions(
+                reuse: true, cleanContainer: false, labels: {testLabel: key}),
+          ),
+          throwsA(isA<StateError>().having((e) => e.message, 'message',
+              contains('docker-commander-no-such-command'))));
+
+      // The container it created is removed:
+      expect(await dc.listContainersByLabel({testLabel: key}), isEmpty);
+    });
+
     test('an attached runner without ready functions is ready at once',
         () async {
       var dc1 = await newCommander();
@@ -485,9 +574,9 @@ Future<void> main() async {
         () async {
       var dc = await newCommander();
 
-      // Exits (and is removed) right after `docker run -d`: `docker wait`
-      // must already be waiting on its ID, not start after a lookup by
-      // name that finds nothing.
+      // Exits (and is removed) right after it starts: its exit code must
+      // still be reported, not lost to a lookup by name that finds
+      // nothing.
       for (var i = 0; i < 3; ++i) {
         var container =
             await runAlpineShared(dc, script: 'echo started-$i; exit 5');
@@ -569,7 +658,7 @@ Future<void> main() async {
         var dc2 = await newCommander();
 
         // Another run attaches while the first one is still initializing
-        // it (no healthcheck: `running` right after `docker run -d`):
+        // it (no healthcheck: `running` as soon as it starts):
         var starting = _InitFailingConfig(
           fail: true,
           initializeDelay: Duration(seconds: 3),
@@ -949,6 +1038,22 @@ Future<void> main() async {
       expect(await c.dropDatabase('db_a'), isTrue, reason: 'IF EXISTS');
       expect(await c.listDatabases(), isNot(contains('db_a')));
 
+      // A copy of the config's database (`postgres`): the commands then
+      // connect to another database (`template1`), not to the template.
+      expect(
+          await c.runSQL('CREATE TABLE t0 (id int); INSERT INTO t0 VALUES (9)'),
+          isNotNull);
+      expect(await c.createDatabase('db_copy', template: c.config.pgDatabase),
+          isTrue);
+      expect(await c.runSQL('SELECT id FROM t0', database: 'db_copy'),
+          contains('9'));
+      expect(await c.dropDatabase('db_copy'), isTrue);
+      expect(await c.databaseExists('db_copy'), isFalse);
+
+      // The command is passed as is, never through a shell:
+      expect(
+          await c.psqlCMD(r"SELECT 'a$HOME`b`' AS v"), contains(r'a$HOME`b`'));
+
       await expectLater(c.createDatabase('db-a'), throwsArgumentError);
       await expectLater(
           c.createDatabase('db_c', template: 'x"y'), throwsArgumentError);
@@ -1011,11 +1116,36 @@ Future<void> main() async {
       // Its connection was killed:
       expect(await (await sleeper)!.waitExit(), isNot(equals(0)));
 
+      // The command is passed as is, never through a shell:
+      expect(
+          await c.mysqlCMD(r"SELECT 'a$HOME`b`' AS v"), contains(r'a$HOME`b`'));
+
       await expectLater(c.createDatabase('db-a'), throwsArgumentError);
       await expectLater(
           c.runSQL('SELECT 1', database: r'x;rm -rf /'), throwsArgumentError);
     });
   }, skip: !dockerRunning);
+
+  test('Database container configs reject unsafe names', () {
+    const unsafe = ['x;touch /tmp/p', r'a$(id)', "a'b", 'a b', '', '-x'];
+    for (var name in unsafe) {
+      expect(() => PostgreSQLContainerConfig(pgDatabase: name),
+          throwsArgumentError,
+          reason: 'pgDatabase: $name');
+      expect(() => PostgreSQLContainerConfig(pgUser: name), throwsArgumentError,
+          reason: 'pgUser: $name');
+      expect(() => MySQLContainerConfig(dbName: name), throwsArgumentError,
+          reason: 'dbName: $name');
+      expect(() => MySQLContainerConfig(dbUser: name), throwsArgumentError,
+          reason: 'dbUser: $name');
+    }
+
+    // Laxer than the names of `createDatabase`:
+    expect(PostgreSQLContainerConfig(pgDatabase: 'my-app.db', pgUser: 'app-1'),
+        isNotNull);
+    expect(
+        MySQLContainerConfig(dbName: 'my-app', dbUser: 'app.user'), isNotNull);
+  });
 }
 
 /// An `alpine` container config whose [initializeContainer] throws when

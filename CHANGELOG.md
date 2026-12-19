@@ -10,28 +10,36 @@ per test file, removed when the run ends.
 
 - **Race-free reuse** (`DockerRunOptions(reuse: true)`): the container is named
   after its config hash (`DockerHostLocal.sharedContainerName`), unless a name
-  is given, and started detached (`docker run -d`). `docker run --name`
-  refuses a name in use, so of runs starting at the same moment, in any
-  process, exactly one starts the container; the others wait until it runs
-  (`DockerHostLocal.sharedContainerWaitTimeout`) and attach to it. Every
-  runner follows its logs: the starting one from the start; an attached one
-  keeps no past output (no replay of the whole log into every client's
-  buffer). Without ready functions, an attached runner follows from attach
-  time (`docker logs --follow --tail 0`) and is ready at once. With ready
+  is given. `docker run --name` refuses a name in use, so of runs starting at
+  the same moment, in any process, exactly one starts the container; the
+  others wait until it runs (`DockerHostLocal.sharedContainerWaitTimeout`)
+  and attach to it. The starting runner follows its `docker run
+  --sig-proxy=false` (attached from before the start, so a container that
+  crashes at once keeps its output and exit code, even with `--rm`; its
+  signals aren't forwarded, so the container outlives it; a release kills
+  it with `SIGKILL`, as it ignores `SIGTERM`). An attached runner follows
+  the logs, and keeps no past output (no replay of the whole log into every
+  client's buffer). Without ready functions, it follows from attach time
+  (`docker logs --follow --tail 0`) and is ready at once. With ready
   functions, they're first checked against a one-shot snapshot of the logs
-  since the container started (streamed, and read only until the output is
-  ready, so a long log isn't read to its end; then dropped): if ready, it
-  follows from attach time; if not (the container is still starting), it
-  follows since the container started (`--since <State.StartedAt>`) and is ready when they
-  say so, as a plain run. It also waits for the container's Docker
-  healthcheck, if any; the database configs then wait for `pg_isready` /
-  `mysqladmin ping`.
+  of the container's current run (streamed, and read only until the output
+  is ready, so a long log isn't read to its end): if ready, the snapshot is
+  dropped and it follows from attach time; if not (the container is still
+  starting), it keeps the snapshot and follows only the lines after its last
+  one (`docker logs --timestamps --since <last>`, timestamps stripped), so
+  each line reaches the ready functions once, and is ready when they say
+  so, as a plain run. The current run's lines are those after the previous
+  run ended (`State.FinishedAt`; the whole log if never stopped), not after
+  `State.StartedAt`, before which the first lines can be timestamped. It
+  also waits for the container's Docker healthcheck, if any; the database
+  configs then wait for `pg_isready` / `mysqladmin ping`.
   - A shared runner's `exitCode` / `waitExit()` are the container's exit
     code (from `docker wait`, also for a container removed on exit), not
-    those of its `docker logs --follow` process. Both follow the container
-    by the ID the run started or found (never looked up again by name), and
-    `docker wait` starts before the logs are followed, so a container that
-    exits at once (and is removed, `--rm`) still reports its exit code.
+    those of the `docker logs --follow` process it follows. Both follow the
+    container by the ID the run started or found (never looked up again by
+    name), and `docker wait` starts before the logs are followed, so a
+    container that exits at once (and is removed, `--rm`) still reports its
+    exit code.
   - Only a `docker run` failing because the name is in use counts as losing
     the race. Any other failure (e.g. a host port already allocated) throws
     a `StateError` with Docker's error at once, after removing the container
@@ -127,7 +135,7 @@ per test file, removed when the run ends.
   rethrown, so it doesn't keep running (and holding its ports) with no
   caller to stop it. A shared container is never stopped there, even by the
   run that started it (other runs may already be attached: a container
-  without a healthcheck is attachable right after `docker run -d`): its
+  without a healthcheck is attachable as soon as it starts): its
   runner is only released.
 - `OutputStream`: the entries over its limit are dropped in one
   `removeRange`, not one `removeAt(0)` each (quadratic on a large batch).
@@ -142,6 +150,16 @@ per test file, removed when the run ends.
   - Names must match `databaseNamePattern` (ASCII letters, digits and `_`, not
     starting with a digit, at most 63 characters), else an `ArgumentError`;
     they're also quoted as identifiers.
+  - PostgreSQL's `createDatabase` / `dropDatabase` run connected to `postgres`
+    (`template1` when `postgres` is involved), not to the config's database,
+    so it can be the template of a copy (PostgreSQL refuses to copy a
+    template with a connection to it).
+- **Config names checked**: `PostgreSQLContainerConfig`'s `pgUser` /
+  `pgDatabase` and `MySQLContainerConfig`'s `dbUser` / `dbName` must match
+  `configNamePattern` (ASCII letters, digits, `_`, `.` and `-`, not starting
+  with `.` or `-`), else an `ArgumentError`. `psqlCMD` and `mysqlCMD` pass
+  every value (the command included, as is) as a separate argument, no
+  longer inside a shell script.
 - `DockerHostLocal.getRunnerByName` prefers a running runner (several can
   follow one shared container).
 - `PostgreSQLContainerConfig.serverPort`: the `port` of `settings`, else
