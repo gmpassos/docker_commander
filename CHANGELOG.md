@@ -4,6 +4,10 @@ Shared containers: one database server for a whole test run (all the test
 files of a `dart test` run, which runs them in one process), with a database
 per test file, removed when the run ends.
 
+- **`apollovm` ^2.36.3**: 2.36.1 and 2.36.2 fail to load the formulas
+  (`Can't find variable: 'name'`, for a class field read in a string
+  interpolation while the formulas load concurrently).
+
 - **Race-free reuse** (`DockerRunOptions(reuse: true)`): the container is named
   after its config hash (`DockerHostLocal.sharedContainerName`), unless a name
   is given, and started detached (`docker run -d`). `docker run --name`
