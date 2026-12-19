@@ -9,6 +9,7 @@ import 'docker_commander_base.dart';
 import 'docker_commander_commands.dart';
 import 'docker_commander_formulas.dart';
 import 'docker_commander_host.dart';
+import 'docker_commander_local_shared.dart';
 import 'docker_commander_run_options.dart';
 
 final _log = Logger('docker_commander/io');
@@ -661,70 +662,65 @@ class DockerHostLocal extends DockerHost {
               }
               return attach(state.id, isReused: true);
             }
-          case 'exited' when hasExplicitName && !state.autoRemove:
-            // Kept on purpose: an explicit name and no `--rm`
-            // (`cleanContainer: false`), so its data (e.g. in an anonymous
-            // volume) outlives a stop. Never removed: started again, then
-            // attached to (as running, on the next loop).
-            if (exitedStartedId == state.id) {
-              // This run started it, and it stopped again: it fails on
-              // start. Not started again until the timeout.
-              throw StateError('Shared container `$name` exited '
-                  '(exit code: ${state.exitCode}) after being started '
-                  'again: it seems to fail on start.'
-                  '${await _containerLogsTail(state.id)}');
-            }
-            _log.info('Starting stopped shared container `$name` '
-                '(exit code: ${state.exitCode}; kept: no `--rm`)');
-            // By ID: a run may have replaced it meanwhile. Several runs may
-            // start it at once: starting a running container succeeds.
-            var result =
-                await Process.run(dockerBinaryPath!, ['start', state.id]);
-            if (result.exitCode != 0) {
-              throw StateError("Can't start stopped shared container `$name` "
-                  '(exit code: ${result.exitCode}): '
-                  '${'${result.stderr}'.trim()}');
-            }
-            exitedStartedId = state.id;
-          case 'exited' || 'dead' when state.autoRemove:
-            // Run with `--rm`: Docker is removing it (e.g. stopped by
-            // another process's `stop(force: true)`), which takes a moment.
-            // Never a crash loop here: this run didn't start it (a run that
-            // starts a container returns at once, and its own runner
-            // reports an exit before ready), so it only waits for the name
-            // to be free, then starts a new one, bounded by
-            // [sharedContainerWaitTimeout]. Removing it too (by ID) only
-            // hurries that; failing is fine (already being removed).
-            _log.info('Shared container `$name` exited '
-                '(exit code: ${state.exitCode}), waiting for its removal '
-                '(`--rm`)');
-            await DockerCMD.removeContainer(this, state.id, force: true);
           case 'exited' || 'dead':
-            if (exitedRemovedId != null && exitedRemovedId != state.id) {
-              // Another container, started (by this or another run) since
-              // this run removed the stopped one, and stopped too: it fails
-              // on start.
-              throw StateError('Shared container `$name` exited '
-                  '(exit code: ${state.exitCode}) after being started '
-                  'again: it seems to fail on start.'
-                  '${await _containerLogsTail(state.id)}');
-            }
-            // Stopped but not removed (no `--rm`, or not yet): remove it to
-            // free the name. By ID: a run may have replaced it meanwhile.
-            // Several runs (and Docker, with `--rm`) may try it; only one
-            // succeeds. A failed removal is tried again on the next loop
-            // while the same container is there; once gone, the name is
-            // free (or taken by a new container).
-            _log.info('Removing stopped shared container `$name` '
-                '(exit code: ${state.exitCode})');
-            var removed =
+            // What to do with it: see [stoppedSharedContainerAction].
+            switch (stoppedSharedContainerAction(state.status,
+                hasExplicitName: hasExplicitName,
+                autoRemove: state.autoRemove)) {
+              case StoppedSharedContainerAction.start:
+                exitedStartedId = await _startStoppedSharedContainer(
+                    name, state,
+                    exitedStartedId: exitedStartedId);
+              case StoppedSharedContainerAction.refuseDead:
+                // Kept on purpose (an explicit name and no `--rm`), but
+                // Docker failed to stop or remove it: it can't be started,
+                // and removing it would lose its data.
+                throw StateError('Shared container `$name` (${state.id}) is '
+                    '`dead` (Docker failed to stop or remove it). It is kept '
+                    '(explicit name, no `--rm`), so it is never removed '
+                    'here, which would lose its data: handle it (e.g. '
+                    'recover its data, then `docker rm -f $name`) and run '
+                    'again.');
+              case StoppedSharedContainerAction.waitRemoval:
+                // Run with `--rm`: Docker is removing it (e.g. stopped by
+                // another process's `stop(force: true)`), which takes a
+                // moment. Never a crash loop here: this run didn't start it
+                // (a run that starts a container returns at once, and its
+                // own runner reports an exit before ready), so it only waits
+                // for the name to be free, then starts a new one, bounded by
+                // [sharedContainerWaitTimeout]. Removing it too (by ID) only
+                // hurries that; failing is fine (already being removed).
+                _log.info('Shared container `$name` exited '
+                    '(exit code: ${state.exitCode}), waiting for its removal '
+                    '(`--rm`)');
                 await DockerCMD.removeContainer(this, state.id, force: true);
-            if (!removed) {
-              _log.info('Stopped shared container `$name` (${state.id}) not '
-                  'removed by this run (already being removed?): '
-                  'checking it again');
+              case StoppedSharedContainerAction.remove:
+                if (exitedRemovedId != null && exitedRemovedId != state.id) {
+                  // Another container, started (by this or another run)
+                  // since this run removed the stopped one, and stopped
+                  // too: it fails on start.
+                  throw StateError('Shared container `$name` exited '
+                      '(exit code: ${state.exitCode}) after being started '
+                      'again: it seems to fail on start.'
+                      '${await _containerLogsTail(state.id)}');
+                }
+                // Stopped but not removed (no `--rm`, or not yet): remove it
+                // to free the name. By ID: a run may have replaced it
+                // meanwhile. Several runs (and Docker, with `--rm`) may try
+                // it; only one succeeds. A failed removal is tried again on
+                // the next loop while the same container is there; once
+                // gone, the name is free (or taken by a new container).
+                _log.info('Removing stopped shared container `$name` '
+                    '(exit code: ${state.exitCode})');
+                var removed = await DockerCMD.removeContainer(this, state.id,
+                    force: true);
+                if (!removed) {
+                  _log.info('Stopped shared container `$name` (${state.id}) '
+                      'not removed by this run (already being removed?): '
+                      'checking it again');
+                }
+                exitedRemovedId = state.id;
             }
-            exitedRemovedId = state.id;
           case 'created':
             if (createdSeenId != state.id) {
               createdSeenId = state.id;
@@ -777,6 +773,38 @@ class DockerHostLocal extends DockerHost {
       ++retry;
       await Future.delayed(Duration(milliseconds: Math.min(1000, 50 * retry)));
     }
+  }
+
+  /// Starts again (`docker start`) the stopped shared container [name] (in
+  /// [state]), kept on purpose: an explicit name and no `--rm`
+  /// (`cleanContainer: false`), so its data (e.g. in an anonymous volume)
+  /// outlives a stop. Never removed: started again, then attached to (as
+  /// running, on [_runShared]'s next loop). Returns its ID, the new
+  /// `exitedStartedId` of [_runShared]: the container this run started
+  /// again. [exitedStartedId] is the previous one: if it's this container,
+  /// it stopped again after this run started it, and fails on start.
+  Future<String> _startStoppedSharedContainer(
+      String name, _SharedContainerState state,
+      {required String? exitedStartedId}) async {
+    if (exitedStartedId == state.id) {
+      // This run started it, and it stopped again: it fails on
+      // start. Not started again until the timeout.
+      throw StateError('Shared container `$name` exited '
+          '(exit code: ${state.exitCode}) after being started '
+          'again: it seems to fail on start.'
+          '${await _containerLogsTail(state.id)}');
+    }
+    _log.info('Starting stopped shared container `$name` '
+        '(exit code: ${state.exitCode}; kept: no `--rm`)');
+    // By ID: a run may have replaced it meanwhile. Several runs may
+    // start it at once: starting a running container succeeds.
+    var result = await Process.run(dockerBinaryPath!, ['start', state.id]);
+    if (result.exitCode != 0) {
+      throw StateError("Can't start stopped shared container `$name` "
+          '(exit code: ${result.exitCode}): '
+          '${'${result.stderr}'.trim()}');
+    }
+    return state.id;
   }
 
   /// Returns the state of the container [name] (see
@@ -1111,7 +1139,8 @@ class DockerHostLocal extends DockerHost {
   /// - For a remote caller with ready functions
   ///   ([replayStartupOutputOnAttach]): it replays the head of the log of
   ///   the container's current run (see [_readLogsHead]), then follows the
-  ///   lines after it (or from now on, if the log went on after the head),
+  ///   lines after it (or from now on, if the log went on after both
+  ///   streams' heads),
   ///   and is ready at once: the caller checks the replayed output.
   ///
   /// A Docker healthcheck, if any, is also waited on (see [_runShared]),
@@ -1172,7 +1201,8 @@ class DockerHostLocal extends DockerHost {
           stderrReadyFunction);
       replayedHead = head.outputStreams;
       if (head.truncated) {
-        // The lines after the head are skipped: from now on only.
+        // Both heads full before the end of the log: the lines after them
+        // are skipped, from now on only.
         followFromNow = true;
       } else {
         // The whole log was read: the lines after it (no gap).
@@ -1248,6 +1278,19 @@ class DockerHostLocal extends DockerHost {
         await _configureContainerNetwork(containerNetwork, runner);
       }
     });
+
+    // Its followed process ended while the container still runs (see
+    // [DockerRunnerLocal._followEnded]): the runner was released, which
+    // marks its output ready, but no ready output was ever seen. A clear
+    // error, instead of a runner that looks ready but isn't running. The
+    // container keeps running for its other runners.
+    if (runner._followEnded) {
+      throw StateError("Can't follow the output of shared container "
+          '`$containerName` ($containerId): it ended while the container is '
+          "still running (a logging driver that can't be read, like "
+          '`--log-driver none`?). The container keeps running; this run is '
+          'released.');
+    }
 
     if (ok) {
       await runner.resolvePorts();
@@ -1511,15 +1554,23 @@ class DockerHostLocal extends DockerHost {
   /// lines, or 128 KiB in byte mode, by default) per stream: the startup
   /// output, where the ready lines are, fits in it, and the other half
   /// leaves room for the output that follows until the remote caller's
-  /// first sync, so it doesn't push the head out of the buffer. Reading
-  /// stops (killing `docker logs`) once a stream's head is full, so a
-  /// long-running container with a large log (e.g. `log_statement=all`)
-  /// isn't read to its end.
+  /// first sync, so it doesn't push the head out of the buffer.
   ///
-  /// The result's `truncated` tells if the log went on after the head (its
-  /// lines then aren't replayed: the runner follows from now on); if not,
-  /// `lastTimestamp` is that of the last line read (or [after]), for the
-  /// runner to follow the lines after it.
+  /// Each stream has its own head: a noisy stream (e.g. PostgreSQL's
+  /// STDERR with `log_statement=all`) filling its head must not stop the
+  /// reading of the other, whose ready line may come later in the log. A
+  /// stream whose head is full is still read (its lines dropped, only their
+  /// timestamps kept) until the other's head is full too, or the log ends.
+  /// Reading stops (killing `docker logs`) once both heads are full, so a
+  /// long-running container with a large log on both streams isn't read to
+  /// its end; with a quiet stream it is (streamed, never kept in memory).
+  ///
+  /// The result's `truncated` tells if the log wasn't read to its end (both
+  /// heads full): the lines after the heads aren't replayed, and the runner
+  /// follows from now on. If not, `lastTimestamp` is that of the last line
+  /// read on either stream, dropped ones included (or [after]): the runner
+  /// follows the lines after it, so no line is lost or passed twice (a
+  /// stream whose head was full skips the dropped lines).
   ///
   /// Used by [_attachRunner] for a remote caller's run attaching to a
   /// shared container (see [run]'s `replayStartupOutputOnAttach`).
@@ -1551,7 +1602,8 @@ class DockerHostLocal extends DockerHost {
     ]);
 
     // The latest timestamp read, on either stream (both come from the same
-    // log). Only used if the log is read to its end (not truncated).
+    // log), including the lines dropped past a full head. Only used if the
+    // log is read to its end (not truncated).
     var lastTimestamp = after;
     void onTimestamp(String key) {
       if (lastTimestamp == null || key.compareTo(lastTimestamp!) > 0) {
@@ -1559,11 +1611,16 @@ class DockerHostLocal extends DockerHost {
       }
     }
 
-    // Completed when a stream's head is full: reading stops there.
-    var headFull = Completer<void>();
+    // The streams (of 2) whose head is full. Each stream counts once.
+    var headsFull = 0;
+    // Completed when both heads are full: reading stops there.
+    var bothHeadsFull = Completer<void>();
     var anyReadyCompleter = Completer<bool>();
     var subscriptions = <StreamSubscription>[];
     var outputsDone = <Future<void>>[];
+    // Whether each stream was read to its end, by index (0: STDOUT, 1:
+    // STDERR): the log was read to its end only if both were.
+    var streamsEnded = [false, false];
 
     OutputStream feed(OutputStreamType type, Stream<List<int>> timestamped,
         OutputReadyFunction readyFunction) {
@@ -1578,12 +1635,16 @@ class DockerHostLocal extends DockerHost {
 
       var done = Completer<void>();
       outputsDone.add(done.future);
+      var streamIndex = type == OutputStreamType.stdout ? 0 : 1;
 
       // Lines (or bytes) taken so far.
       var taken = 0;
+      // This stream's head is full: its next lines are dropped (still read,
+      // so their timestamps count, see `onTimestamp`).
+      var full = false;
 
       subscriptions.add(output.listen((chunk) {
-        if (headFull.isCompleted) return;
+        if (full) return;
 
         // Cut the chunk at the end of the head: a chunk (whole lines, see
         // [_stripDockerLogTimestamps]) can hold more lines than the limit,
@@ -1609,8 +1670,14 @@ class DockerHostLocal extends DockerHost {
           (outputStream as OutputStream<int>).addAll(head);
         }
 
-        if (taken >= headLimit) headFull.complete();
+        if (taken >= headLimit) {
+          full = true;
+          if (++headsFull == 2 && !bothHeadsFull.isCompleted) {
+            bothHeadsFull.complete();
+          }
+        }
       }, onDone: () {
+        streamsEnded[streamIndex] = true;
         if (!done.isCompleted) done.complete();
       }));
 
@@ -1622,10 +1689,12 @@ class DockerHostLocal extends DockerHost {
     var stderr =
         feed(OutputStreamType.stderr, process.stderr, stderrReadyFunction);
 
-    // A full head, or the end of the log (both streams done):
-    await Future.any([headFull.future, Future.wait(outputsDone)]);
+    // Both heads full, or the end of the log (both streams done):
+    await Future.any([bothHeadsFull.future, Future.wait(outputsDone)]);
 
-    var truncated = headFull.isCompleted;
+    // Before the kill below, which ends the streams too: read to its end
+    // only if both streams had ended by themselves.
+    var truncated = !(streamsEnded[0] && streamsEnded[1]);
 
     process.kill();
     for (var s in subscriptions) {
@@ -2209,13 +2278,32 @@ class DockerRunnerLocal extends DockerProcessLocal implements DockerRunner {
     return ok;
   }
 
+  /// How long [_resolveExitCode] waits for `docker wait` once the followed
+  /// [process] ended. When the container stops, both end together, so this
+  /// is only reached if the logs ended while the container still runs (see
+  /// [_followEnded]): without a bound, the runner would never exit nor be
+  /// ready, and a [DockerHost.run] waiting for its ready output would hang.
+  static const Duration _containerWaitAfterFollowEnd = Duration(seconds: 5);
+
+  /// Set (with [isReleased]) when this shared runner's followed [process]
+  /// ended while its container is still running: e.g. `docker logs
+  /// --follow` failing at once on a container whose logging driver can't
+  /// be read (`--log-driver none`), or the Docker CLI killed. The runner
+  /// no longer follows the container: it's released, without an exit code
+  /// (see [_resolveExitCode]). [DockerHostLocal._attachRunner] then fails
+  /// the run, if not over yet.
+  bool _followEnded = false;
+
   /// For a shared runner, the exit code of the container, not of its
   /// `docker logs --follow` [process] (see [_containerWaitProcess]):
   /// - `null` if released (see [release]): the container may still run.
-  /// - Otherwise, waits for `docker wait` (the logs may end before the
-  ///   container does, e.g. if `docker logs` itself fails); if it fails,
-  ///   the container's `State.ExitCode`; if it can't be inspected either
-  ///   (already removed), the [processExitCode].
+  /// - Otherwise, waits for `docker wait` (the logs may end a moment before
+  ///   the container does), at most [_containerWaitAfterFollowEnd]; if it
+  ///   fails or times out, inspects the container: still running, the
+  ///   followed process ended on its own (see [_followEnded]): the runner
+  ///   is released, and `null` returned (no exit code); stopped, its
+  ///   `State.ExitCode`; if it can't be inspected either (already
+  ///   removed), the [processExitCode].
   @override
   Future<int?> _resolveExitCode(int processExitCode) async {
     if (!isShared) return processExitCode;
@@ -2223,11 +2311,16 @@ class DockerRunnerLocal extends DockerProcessLocal implements DockerRunner {
 
     var waitProcess = _containerWaitProcess;
     if (waitProcess != null) {
-      var waitExitCode = await waitProcess.exitCode;
+      // `null` on timeout: the container may still be running.
+      var waitExitCode = await waitProcess.exitCode
+          .then<int?>((c) => c)
+          .timeout(_containerWaitAfterFollowEnd, onTimeout: () => null);
       if (_released) return null;
-      var output = await _containerWaitOutput;
-      var code = int.tryParse(output?.trim() ?? '');
-      if (waitExitCode == 0 && code != null) return code;
+      if (waitExitCode != null) {
+        var output = await _containerWaitOutput;
+        var code = int.tryParse(output?.trim() ?? '');
+        if (waitExitCode == 0 && code != null) return code;
+      }
     }
 
     var containerId = _id;
@@ -2236,11 +2329,29 @@ class DockerRunnerLocal extends DockerProcessLocal implements DockerRunner {
         'container',
         'inspect',
         '--format',
-        '{{.State.ExitCode}}',
+        '{{.State.Running}}|{{.State.ExitCode}}',
         containerId,
       ]);
-      var code = int.tryParse('${result.stdout}'.trim());
-      if (result.exitCode == 0 && code != null) return code;
+      if (result.exitCode == 0) {
+        var parts = '${result.stdout}'.trim().split('|');
+        if (parts[0] == 'true') {
+          // Still running (also when paused or restarting): only the
+          // followed process ended. Not an exit: released instead, which
+          // also kills the pending `docker wait`.
+          if (_released) return null;
+          _log.warning('The output of shared container `$containerName` '
+              '($containerId) is no longer followed: its followed process '
+              '(`docker logs --follow`, or the `docker run` that started '
+              'it) ended while the container is still running (a logging '
+              "driver that can't be read, like `--log-driver none`?). "
+              'Releasing its runner.');
+          _followEnded = true;
+          await dockerHost._releaseRunner(this);
+          return null;
+        }
+        var code = parts.length > 1 ? int.tryParse(parts[1]) : null;
+        if (code != null) return code;
+      }
     }
 
     return processExitCode;

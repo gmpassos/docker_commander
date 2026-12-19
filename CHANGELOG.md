@@ -40,6 +40,11 @@ per test file, removed when the run ends.
     name), and `docker wait` starts before the logs are followed, so a
     container that exits at once (and is removed, `--rm`) still reports its
     exit code.
+  - If a shared runner's followed process ends while its container still
+    runs (e.g. `docker logs` can't read a `--log-driver none` container),
+    it waits at most 5s for `docker wait`, then is released (no exit code,
+    not running), instead of waiting forever; a run still waiting for its
+    ready output then throws a `StateError`.
   - Only a `docker run` failing because the name is in use counts as losing
     the race. Any other failure (e.g. a host port already allocated) throws
     a `StateError` with Docker's error at once, after removing the container
@@ -55,7 +60,10 @@ per test file, removed when the run ends.
     follows its logs since that start only (`--since <State.StartedAt>`, so
     the previous run's ready lines don't count), and its runner is still
     shared. If it stops again after this run started it, the run throws a
-    `StateError` with its exit code and last log lines.
+    `StateError` with its exit code and last log lines. Such a container
+    found `dead` (Docker failed to stop or remove it) is never removed
+    either (its data would be lost): the run throws a `StateError`, for the
+    user to handle it.
   - A stopped container with that name and hash run with `--rm` is being
     removed by Docker (e.g. after another process's `stop(force: true)`):
     the run waits for the name to be free (also removing it by ID) and
@@ -83,7 +91,9 @@ per test file, removed when the run ends.
     then replays the head of its current run's log (at most half of
     `outputLimit` per stream, where the startup output is, so a long log
     can't push the ready lines out of the server runner's buffer before the
-    client's first sync) and follows it from there, and answers
+    client's first sync; each stream has its own head, so a noisy stream
+    doesn't hide the other's ready line) and follows it from there, and
+    answers
     `replaysStartupOutput`, so the client's ready functions check (and wait
     for) the startup output, as a local attached run does. An older server
     ignores it (and doesn't answer it): the client's attached runner is
@@ -150,9 +160,12 @@ per test file, removed when the run ends.
   `databaseExists(name)`.
   - `runSQL`, `runSQLScript`, `psqlCMD` and `mysqlCMD` take an optional
     `database` (default: the config's).
-  - Names must match `databaseNamePattern` (ASCII letters, digits and `_`, not
-    starting with a digit, at most 63 characters), else an `ArgumentError`;
-    they're also quoted as identifiers.
+  - A new database's name must match `databaseNamePattern` (ASCII letters,
+    digits and `_`, not starting with a digit, at most 63 characters), else
+    an `ArgumentError`. A name referring to an existing database (`template`,
+    `databaseExists`, `dropDatabase`, the `database` parameters) may also be
+    any `configNamePattern` name, like a config's `my-app`. Names are always
+    quoted as identifiers (MySQL: backticks).
   - PostgreSQL's `createDatabase` / `dropDatabase` run connected to `postgres`
     (`template1` when `postgres` is involved), not to the config's database,
     so it can be the template of a copy (PostgreSQL refuses to copy a
@@ -189,6 +202,12 @@ per test file, removed when the run ends.
   can't resolve).
 - `PostgreSQLContainer.runSQLScript`: the temporary script name has a random
   part (runs from other processes can share the container).
+- **Known limitations**:
+  - The Windows `stopWhenProcessExits` watcher (PowerShell) isn't run in CI.
+  - Through a remote host, the run that *starts* a shared container with
+    ready functions can still miss a ready line if the container prints more
+    than `outputLimit` lines before the client's first sync (the replayed
+    head only applies to runs attaching to a running container).
 
 ## 3.1.0
 

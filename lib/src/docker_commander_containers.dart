@@ -442,19 +442,44 @@ const String _entrypointDoneCondition = r'''( '''
     r'''docker-entrypoint*|*:docker-entrypoint*) exit 1;; esac; '''
     r'''done; exit 0 )''';
 
-/// A database name accepted by the database containers' `createDatabase`,
-/// `dropDatabase`... and `database` parameters: ASCII letters, digits and
-/// `_`, not starting with a digit, at most 63 characters (the PostgreSQL
-/// limit; MySQL's is 64). Names are also quoted as identifiers, but this
-/// rejects anything that would need care in a shell or a log.
+/// A database name accepted by the database containers' `createDatabase`
+/// for a new database: ASCII letters, digits and `_`, not starting with a
+/// digit, at most 63 characters (the PostgreSQL limit; MySQL's is 64).
+/// Names are also quoted as identifiers, but this rejects anything that
+/// would need care in a shell or a log.
+///
+/// A name referring to an existing database (`createDatabase`'s
+/// `template`, `databaseExists`, `dropDatabase` and the `database`
+/// parameters) may also be any [configNamePattern] name, as the config's
+/// own database (e.g. `my-app`).
 final RegExp databaseNamePattern = RegExp(r'^[A-Za-z_][A-Za-z0-9_]{0,62}$');
 
 /// Returns [name] if it matches [databaseNamePattern], otherwise throws an
-/// [ArgumentError]. Used by the database containers.
+/// [ArgumentError]. Used by the database containers for a database they
+/// create.
 String _checkDatabaseName(String name, [String parameter = 'name']) {
   if (!databaseNamePattern.hasMatch(name)) {
     throw ArgumentError.value(name, parameter,
         'Invalid database name (expected: ${databaseNamePattern.pattern})');
+  }
+  return name;
+}
+
+/// Returns [name] if it matches [configNamePattern] (which includes every
+/// [databaseNamePattern] name), otherwise throws an [ArgumentError]. Used
+/// by the database containers for a name referring to an existing
+/// database, which may be the config's own (e.g. `my-app`, see
+/// [_checkConfigName]).
+///
+/// Still injection-safe: a [configNamePattern] name has no quote,
+/// backtick, space or shell character, and never starts with `-` (not
+/// read as an option where it's a command argument, like `psql -d` or
+/// `mysql -D`). In SQL it's quoted as an identifier, or in a literal,
+/// which it can't close.
+String _checkExistingDatabaseName(String name, [String parameter = 'name']) {
+  if (!configNamePattern.hasMatch(name)) {
+    throw ArgumentError.value(name, parameter,
+        'Invalid database name (expected: ${configNamePattern.pattern})');
   }
   return name;
 }
@@ -516,11 +541,12 @@ class PostgreSQLContainer extends DockerContainer {
   /// With a [template], the new database is a copy of it (schema and
   /// data): much faster than creating the same schema again. PostgreSQL
   /// refuses to copy a template with other open connections. Any database
-  /// can be the template, including the [config] database.
+  /// can be the template, including the [config] database (whose name may
+  /// be any [configNamePattern] name, like `my-app`).
   ///
   /// Returns `true` if created.
   Future<bool> createDatabase(String name, {String? template}) async {
-    var sql = 'CREATE DATABASE ${_quoteName(name)}';
+    var sql = 'CREATE DATABASE ${_quoteName(_checkDatabaseName(name))}';
     if (template != null) {
       sql += ' TEMPLATE ${_quoteName(template, 'template')}';
     }
@@ -564,14 +590,16 @@ class PostgreSQLContainer extends DockerContainer {
   Future<bool> databaseExists(String name) async {
     // Safe in a literal: a valid name has no quotes.
     var output = await _psqlExec('SELECT 1 FROM pg_database '
-        "WHERE datname = '${_checkDatabaseName(name)}'");
+        "WHERE datname = '${_checkExistingDatabaseName(name)}'");
     return output?.trim() == '1';
   }
 
   /// Quotes [name] as an identifier, after checking it with
-  /// [_checkDatabaseName].
+  /// [_checkExistingDatabaseName] (a new database's name is also checked
+  /// with [_checkDatabaseName] by [createDatabase]). Quoted, a name with
+  /// `-` or `.` (like `my-app`) is a single identifier.
   static String _quoteName(String name, [String parameter = 'name']) =>
-      '"${_checkDatabaseName(name, parameter).replaceAll('"', '""')}"';
+      '"${_checkExistingDatabaseName(name, parameter).replaceAll('"', '""')}"';
 
   /// Runs one [sql] command with `psql -c`, passed as an argument (no
   /// shell), in [database] (default: the [config] database). Returns the
@@ -580,7 +608,7 @@ class PostgreSQLContainer extends DockerContainer {
   Future<String?> _psqlExec(String sql, {String? database}) async {
     var process = await exec('sh', [
       ..._psqlShellArgs(database != null
-          ? _checkDatabaseName(database, 'database')
+          ? _checkExistingDatabaseName(database, 'database')
           : config.pgDatabase),
       '-X',
       '-q',
@@ -639,7 +667,7 @@ class PostgreSQLContainer extends DockerContainer {
   /// database by default.
   Future<String?> runSQLScript(String sql, {String? database}) async {
     var db = database != null
-        ? _checkDatabaseName(database, 'database')
+        ? _checkExistingDatabaseName(database, 'database')
         : config.pgDatabase;
 
     // Random too: runs in other processes (sharing this container) can
@@ -715,7 +743,7 @@ class PostgreSQLContainer extends DockerContainer {
 
   Future<String?> _psqlCMD(String cmd, String? database) async {
     var db = database != null
-        ? _checkDatabaseName(database, 'database')
+        ? _checkExistingDatabaseName(database, 'database')
         : config.pgDatabase;
 
     // The same connection as [_psqlExec] (see [_psqlShellArgs]). Every
@@ -974,7 +1002,9 @@ class MySQLContainer extends DockerContainer {
     if (template != null) {
       throw UnsupportedError('MySQL has no template databases');
     }
-    return await _mysqlExec('CREATE DATABASE ${_quoteName(name)}') != null;
+    return await _mysqlExec(
+            'CREATE DATABASE ${_quoteName(_checkDatabaseName(name))}') !=
+        null;
   }
 
   /// Drops the database [name], if it exists. With [force], first kills
@@ -1016,14 +1046,16 @@ class MySQLContainer extends DockerContainer {
   Future<bool> databaseExists(String name) async {
     // Safe in a literal: a valid name has no quotes.
     var output = await _mysqlExec('SELECT 1 FROM information_schema.SCHEMATA '
-        "WHERE SCHEMA_NAME = '${_checkDatabaseName(name)}'");
+        "WHERE SCHEMA_NAME = '${_checkExistingDatabaseName(name)}'");
     return output?.trim() == '1';
   }
 
-  /// Quotes [name] as an identifier, after checking it with
-  /// [_checkDatabaseName].
+  /// Quotes [name] as an identifier (backticks), after checking it with
+  /// [_checkExistingDatabaseName] (a new database's name is also checked
+  /// with [_checkDatabaseName] by [createDatabase]). Quoted, a name with
+  /// `-` or `.` (like `my-app`) is a single identifier.
   static String _quoteName(String name) =>
-      '`${_checkDatabaseName(name).replaceAll('`', '``')}`';
+      '`${_checkExistingDatabaseName(name).replaceAll('`', '``')}`';
 
   /// Runs [sql] as `root` with `mysql -e`, passed as an argument (no
   /// shell), in [database] (default: none). Returns the output without
@@ -1043,7 +1075,10 @@ class MySQLContainer extends DockerContainer {
       if (socket.isNotEmpty) '--socket=$socket',
       '--batch',
       '--skip-column-names',
-      if (database != null) ...['-D', _checkDatabaseName(database, 'database')],
+      if (database != null) ...[
+        '-D',
+        _checkExistingDatabaseName(database, 'database')
+      ],
       '-e',
       sql,
     ]);
@@ -1079,7 +1114,7 @@ class MySQLContainer extends DockerContainer {
 
   Future<String?> _mysqlCMD(String cmd, String? database) async {
     var db = database != null
-        ? _checkDatabaseName(database, 'database')
+        ? _checkExistingDatabaseName(database, 'database')
         : config.dbName;
 
     // The same connection as [_mysqlExec]: the socket of the settings, and

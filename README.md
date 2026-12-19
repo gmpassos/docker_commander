@@ -492,9 +492,17 @@ await postgres.dropDatabase('test_b', force: true);
 ```
 
 `MySQLContainer` has the same methods (no `template`: MySQL has none).
-Database names are letters, digits and `_` (`databaseNamePattern`). Any
-database can be a template, the config's included, as long as nothing else
-is connected to it.
+New database names are letters, digits and `_` (`databaseNamePattern`); an
+existing database (a `template`, `databaseExists`, `dropDatabase`, the
+`database` parameters) may also have a config's name, like `my-app`
+(`configNamePattern`). Any database can be a template, the config's
+included, as long as nothing else is connected to it.
+
+Known limitations of shared containers (`DockerRunOptions(reuse: true)`):
+the Windows `stopWhenProcessExits` watcher isn't run in CI; and through a
+remote host, the run that *starts* a shared container with ready functions
+can still miss a ready line if the container prints more than
+`outputLimit` lines before the client's first sync.
 
 `PostgreSQLContainer` and `MySQLContainer` wait until the server accepts
 connections (`pg_isready`, `mysqladmin ping`) before `run` returns.

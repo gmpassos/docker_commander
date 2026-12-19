@@ -240,6 +240,66 @@ Future<void> main() async {
       }
     });
 
+    test(
+        'an attached remote runner sees a STDOUT ready line after a noisy '
+        'STDERR', () async {
+      var listenPort = await preSetup();
+      var dc1 = DockerCommander(remoteHost(listenPort));
+      await dc1.initialize();
+      var dc2 = DockerCommander(remoteHost(listenPort));
+      await dc2.initialize();
+
+      var label = 'remote-noisy-stderr-${dc1.session}';
+      const outputLimit = 20;
+
+      // 3 times `outputLimit` lines on STDERR, then the ready line on
+      // STDOUT: STDERR's head (half the limit) fills first, and must not
+      // stop the reading of STDOUT's.
+      Future<DockerContainer?> runShared(DockerCommander dc,
+              {OutputReadyFunction? stdoutReadyFunction}) =>
+          dc.run(
+            'alpine',
+            imageArgs: [
+              'sh',
+              '-c',
+              'for i in \$(seq 1 ${outputLimit * 3}); do echo err-\$i >&2; '
+                  'done; echo ready-marker; sleep 600'
+            ],
+            options: DockerRunOptions(
+                reuse: true, labels: {'docker_commander.test': label}),
+            outputLimit: outputLimit,
+            stdoutReadyFunction: stdoutReadyFunction,
+          );
+
+      DockerContainer? first;
+      DockerContainer? second;
+      try {
+        first = await runShared(dc1);
+        expect(first!.isReused, isFalse);
+
+        // The whole log written before the second client attaches:
+        var deadline = DateTime.now().add(Duration(seconds: 10));
+        while (DateTime.now().isBefore(deadline)) {
+          var logs = await Process.run('docker', ['logs', first.id!]);
+          if ('${logs.stdout}'.contains('ready-marker')) break;
+          await Future.delayed(Duration(milliseconds: 100));
+        }
+
+        // Without its ready line it would wait forever:
+        second = await runShared(dc2,
+                stdoutReadyFunction: (output, data) =>
+                    '$data'.contains('ready-marker'))
+            .timeout(Duration(seconds: 30));
+        expect(second!.isReused, isTrue);
+        expect(second.stdout!.asString, contains('ready-marker'));
+      } finally {
+        await (first ?? second)
+            ?.stop(force: true, timeout: Duration(seconds: 1));
+        await dc2.close();
+        await dc1.close();
+      }
+    });
+
     test('a failed request logs no secrets', () async {
       const secret = 'remote-S3cret-41ab';
 

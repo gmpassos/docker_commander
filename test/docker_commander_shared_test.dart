@@ -5,6 +5,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:docker_commander/docker_commander_vm.dart';
+import 'package:docker_commander/src/docker_commander_local_shared.dart';
 import 'package:logging/logging.dart';
 import 'package:test/test.dart';
 
@@ -514,6 +515,43 @@ Future<void> main() async {
       expect(second.name, equals(first.name));
       expect(second.runner.isReady, isTrue);
       expect(second.stdout!.asString, isEmpty, reason: 'no replay');
+    });
+
+    test(
+        "an attached runner whose logs can't be read (`--log-driver none`) "
+        'fails instead of hanging', () async {
+      var dc1 = await newCommander();
+      var dc2 = await newCommander();
+
+      Future<DockerContainer?> runShared(DockerCommander dc) => dc.run(
+            'alpine',
+            imageArgs: ['sh', '-c', 'echo started; sleep 600'],
+            options: DockerRunOptions(
+                reuse: true,
+                labels: {testLabel: key},
+                extraArgs: ['--log-driver', 'none']),
+            stdoutReadyFunction: (output, data) => '$data'.contains('started'),
+          );
+
+      // The run that starts it follows its `docker run`, attached to its
+      // output (not through the logging driver): ready.
+      var first = await runShared(dc1).timeout(Duration(seconds: 30));
+      expect(first!.isReused, isFalse);
+      expect(first.runner.isReady, isTrue);
+
+      // An attached run reads `docker logs`, which fails at once with this
+      // driver, while the container keeps running: a clear error, within a
+      // bound, never waiting forever for its ready output or `docker wait`.
+      var sw = Stopwatch()..start();
+      await expectLater(
+          runShared(dc2).timeout(Duration(seconds: 30)),
+          throwsA(isA<StateError>().having(
+              (e) => e.message, 'message', contains('--log-driver none'))));
+      _log.info('Attached run failed after ${sw.elapsedMilliseconds}ms');
+
+      // The container keeps running for its other runner:
+      expect(await dc2.isContainerRunning(first.name), isTrue);
+      expect(first.runner.isRunning, isTrue);
     });
 
     test('stop(force: true) after a release stops the container', () async {
@@ -1063,6 +1101,38 @@ Future<void> main() async {
           c.runSQLScript('SELECT 1', database: 'a b'), throwsArgumentError);
     });
 
+    test('PostgreSQL: a config database named `my-app`', () async {
+      var c = await PostgreSQLContainerConfig(
+              hostPort: 0, ephemeral: true, pgDatabase: 'my-app')
+          .run(dockerCommander);
+
+      // Its own database, as any database parameter (quoted identifier):
+      expect(await c.databaseExists('my-app'), isTrue);
+      expect(
+          await c.runSQLScript(
+              'CREATE TABLE t (id int);\nINSERT INTO t VALUES (5);',
+              database: 'my-app'),
+          isNotNull);
+      expect(await c.runSQL('SELECT id FROM t', database: 'my-app'),
+          contains('5'));
+
+      // A template: a copy of it, schema and data.
+      expect(await c.createDatabase('test_a', template: 'my-app'), isTrue);
+      expect(await c.runSQL('SELECT id FROM t', database: 'test_a'),
+          contains('5'));
+
+      expect(await c.dropDatabase('test_a'), isTrue);
+      expect(await c.databaseExists('test_a'), isFalse);
+
+      // A new database still takes the strict names; unsafe names are
+      // still refused where an existing one is expected:
+      await expectLater(c.createDatabase('my-copy'), throwsArgumentError);
+      await expectLater(
+          c.createDatabase('test_b', template: 'my"app'), throwsArgumentError);
+      await expectLater(c.databaseExists("my-app'--"), throwsArgumentError);
+      await expectLater(c.dropDatabase('-x'), throwsArgumentError);
+    });
+
     test('MySQL', () async {
       var c = await MySQLContainerConfig(hostPort: 0, ephemeral: true)
           .run(dockerCommander);
@@ -1123,8 +1193,53 @@ Future<void> main() async {
       await expectLater(c.createDatabase('db-a'), throwsArgumentError);
       await expectLater(
           c.runSQL('SELECT 1', database: r'x;rm -rf /'), throwsArgumentError);
+
+      // An existing database named like a config's (`my-app`): referred to
+      // as a quoted identifier (backticks) and in literals.
+      expect(await c.runSQL('CREATE DATABASE `my-app`'), isNotNull);
+      expect(await c.databaseExists('my-app'), isTrue);
+      expect(
+          await c.runSQL('CREATE TABLE t (id int); INSERT INTO t VALUES (3);',
+              database: 'my-app'),
+          isNotNull);
+      expect(await c.runSQL('SELECT id FROM t', database: 'my-app'),
+          contains('3'));
+      expect(await c.dropDatabase('my-app', force: true), isTrue);
+      expect(await c.databaseExists('my-app'), isFalse);
     });
   }, skip: !dockerRunning);
+
+  test('A stopped shared container: what a run does with it', () {
+    StoppedSharedContainerAction action(String status,
+            {required bool hasExplicitName, required bool autoRemove}) =>
+        stoppedSharedContainerAction(status,
+            hasExplicitName: hasExplicitName, autoRemove: autoRemove);
+
+    // Kept on purpose (explicit name, no `--rm`): started again if
+    // `exited`; a `dead` one is refused, never removed (its data is kept).
+    expect(action('exited', hasExplicitName: true, autoRemove: false),
+        StoppedSharedContainerAction.start);
+    expect(action('dead', hasExplicitName: true, autoRemove: false),
+        StoppedSharedContainerAction.refuseDead);
+
+    // With `--rm`: Docker removes it.
+    for (var status in ['exited', 'dead']) {
+      for (var explicit in [true, false]) {
+        expect(action(status, hasExplicitName: explicit, autoRemove: true),
+            StoppedSharedContainerAction.waitRemoval,
+            reason: '$status, explicit name: $explicit');
+      }
+    }
+
+    // A generated name and no `--rm`: a leftover, removed.
+    expect(action('exited', hasExplicitName: false, autoRemove: false),
+        StoppedSharedContainerAction.remove);
+    expect(action('dead', hasExplicitName: false, autoRemove: false),
+        StoppedSharedContainerAction.remove);
+
+    expect(() => action('running', hasExplicitName: true, autoRemove: false),
+        throwsArgumentError);
+  });
 
   test('Database container configs reject unsafe names', () {
     const unsafe = ['x;touch /tmp/p', r'a$(id)', "a'b", 'a b', '', '-x'];
